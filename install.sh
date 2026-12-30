@@ -47,13 +47,30 @@ echo "==> Installing waf-regression-lab (editable) and dependencies..."
 .venv/bin/python -m pip install --upgrade pip --quiet
 .venv/bin/python -m pip install -e ".[dev]" --quiet
 
-# 4. Initialize .env and writable audit log folder
+# Verify packaged dashboard templates and static assets are accessible.
+.venv/bin/python -c "
+import pathlib, waf_lab
+base = pathlib.Path(waf_lab.__file__).resolve().parent
+for rel in ('templates/dashboard.html', 'static/dashboard.css', 'static/dashboard.js'):
+    p = base / rel
+    assert p.is_file(), f'Missing packaged dashboard asset: {p}'
+print('    Dashboard assets verified OK')
+"
+
+# 4. Initialize .env and least-privilege directories (never chmod 777)
 if [[ ! -f ".env" ]]; then
   cp .env.example .env
+  chmod 600 .env || true
   echo "    Created .env from .env.example"
 fi
 mkdir -p lab/waf/logs results data
-chmod 777 lab/waf/logs || true
+chmod 750 lab/waf/logs results data || true
+if [[ "$(id -u)" -eq 0 ]]; then
+  chown 101:101 lab/waf/logs || true
+  chown 10001:10001 data || true
+else
+  echo "    Note: if Docker reports permission denied on lab/waf/logs, run: sudo chown 101:101 lab/waf/logs && chmod 750 lab/waf/logs"
+fi
 
 # 5. Build corpora if missing
 if [[ ! -f "corpora/full-regression.jsonl" ]]; then
@@ -77,5 +94,5 @@ echo ""
 echo "Install complete!"
 echo "Next steps:"
 echo "  .venv/bin/waf-lab up"
-echo "  .venv/bin/waf-lab run --min-dr 0.90 --max-fpr 0.10"
+echo "  .venv/bin/waf-lab run --min-dr 0.90 --max-fpr 0.10 --strict-audit"
 echo "  .venv/bin/waf-lab dashboard"

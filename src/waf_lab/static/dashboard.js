@@ -79,22 +79,29 @@ function renderKpis(run) {
   const s = run.summary;
   const drClass = s.detection_rate === null ? "" : s.detection_rate >= 0.95 ? "kpi-good" : "kpi-warn";
   const fpClass = s.false_positive_rate === null ? "" : s.false_positive_rate === 0 ? "kpi-good" : s.false_positive_rate <= 0.05 ? "kpi-warn" : "kpi-bad";
+  const validAtk = s.valid_attacks_total ?? (s.true_positives + s.false_negatives);
+  const validBen = s.valid_benign_total ?? (s.false_positives + s.true_negatives);
+  const errCount = s.errors_count ?? 0;
+  const incCount = s.inconclusive_count ?? 0;
+  const errNote = (errCount || incCount)
+    ? ` · <span class="${errCount ? "kpi-bad" : "kpi-warn"}">${errCount} err / ${incCount} inc</span>`
+    : "";
 
   $("#kpiGrid").innerHTML = `
     <div class="kpi-card">
       <div class="kpi-label">Detection Rate</div>
       <div class="kpi-value ${drClass}">${fmtPct(s.detection_rate)}</div>
-      <div class="kpi-sub">${s.true_positives}/${s.attacks_total} attacks blocked · ${s.false_negatives} missed</div>
+      <div class="kpi-sub">${s.true_positives}/${validAtk} valid attacks blocked · ${s.false_negatives} missed${errNote}</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">False Positive Rate</div>
       <div class="kpi-value ${fpClass}">${fmtPct(s.false_positive_rate)}</div>
-      <div class="kpi-sub">${s.false_positives}/${s.benign_total} benign blocked</div>
+      <div class="kpi-sub">${s.false_positives}/${validBen} valid benign blocked</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Paranoia Level</div>
       <div class="kpi-value">PL${esc(run.config.blocking_paranoia_level)}</div>
-      <div class="kpi-sub">Threshold ${esc(run.config.inbound_anomaly_threshold)} · CRS ${esc(run.config.crs_version)}</div>
+      <div class="kpi-sub">Threshold ${esc(run.config.inbound_anomaly_threshold)} · CRS ${esc(run.config.crs_version)}${run.config.verified_against_container ? " · verified" : ""}</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Avg WAF Overhead</div>
@@ -102,6 +109,66 @@ function renderKpis(run) {
       <div class="kpi-sub">p50 ${fmtMs(s.p50_overhead_ms)} · p95 ${fmtMs(s.p95_overhead_ms)}</div>
     </div>
   `;
+}
+
+function renderPlAndRuleMetrics(run) {
+  const s = run.summary;
+  const cov = s.audit_coverage !== null && s.audit_coverage !== undefined
+    ? `${(s.audit_coverage * 100).toFixed(1)}% audit`
+    : `${s.audit_matched_requests ?? 0}/${s.total_requests} audit`;
+  const est = s.estimated_score_count ? ` · ${s.estimated_score_count} est. scores` : "";
+  $("#auditCoverageBadge").textContent = `${cov}${est}`;
+
+  const plEntries = Object.entries(s.by_paranoia_level || {});
+  if (!plEntries.length) {
+    $("#plBreakdown").innerHTML = `<div class="empty-state">No paranoia-level rule telemetry in this run.</div>`;
+  } else {
+    const maxMatches = Math.max(...plEntries.map(([, v]) => v.matches || 0), 1);
+    $("#plBreakdown").innerHTML = plEntries
+      .map(([pl, v]) => {
+        const w = Math.max(4, Math.round(((v.matches || 0) / maxMatches) * 100));
+        return `
+          <div style="margin-bottom:10px;">
+            <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:3px;">
+              <span class="mono"><strong>${esc(pl)}</strong></span>
+              <span class="muted">${v.matches} matches · ${v.TP} TP · ${v.FP} FP</span>
+            </div>
+            <div style="height:8px;background:#1e293b;border-radius:999px;overflow:hidden;">
+              <div style="height:100%;width:${w}%;background:${v.FP > 0 ? "#f59e0b" : "#38bdf8"};border-radius:999px;"></div>
+            </div>
+          </div>`;
+      })
+      .join("");
+  }
+
+  const tbody = $("#ruleMetricsTable tbody");
+  const metrics = s.rule_metrics || [];
+  if (!metrics.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">Run a new replay to populate rule-level metrics.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = metrics
+    .map(
+      (r) => `
+        <tr data-rule="${esc(r.rule_id)}">
+          <td><span class="rule-pill">${esc(r.rule_id)}</span></td>
+          <td class="mono small">${r.paranoia_level ? `PL${r.paranoia_level}` : "—"}</td>
+          <td>${r.match_count}</td>
+          <td>${r.tp_count}</td>
+          <td>${r.fp_count ? `<span class="badge badge-fp">${r.fp_count}</span>` : "0"}</td>
+          <td class="small muted">${esc(r.sample_message)}</td>
+        </tr>`
+    )
+    .join("");
+  $$("#ruleMetricsTable tbody tr").forEach((tr) => {
+    tr.addEventListener("click", () => {
+      state.outcomeFilter = "";
+      $$("#outcomeChips .chip").forEach((c) => c.classList.toggle("active", c.dataset.outcome === ""));
+      $("#ruleFilter").value = tr.dataset.rule;
+      switchTab("requests");
+      loadRequests();
+    });
+  });
 }
 
 function renderAttackChart(run) {
@@ -300,14 +367,26 @@ async function openDrawer(requestId) {
         .join("")
     : `<div class="empty-state">No ModSecurity rules triggered for this transaction.</div>`;
 
+  const payloadSourceLabel = detail.payload_source === "stored_snapshot"
+    ? "Immutable snapshot stored with run"
+    : detail.payload_source === "corpus_fallback"
+      ? "Legacy corpus fallback (pre-v1.2.0 run)"
+      : "Unavailable";
+
   const payloadHtml = detail.request_payload
-    ? `<pre class="code-block">${esc(JSON.stringify(detail.request_payload, null, 2))}</pre>`
-    : `<div class="muted small">Original corpus payload not found locally.</div>`;
+    ? `<div class="muted small" style="margin-bottom:4px;">Source: ${esc(payloadSourceLabel)}</div><pre class="code-block">${esc(JSON.stringify(detail.request_payload, null, 2))}</pre>`
+    : `<div class="muted small">Original request payload unavailable.</div>`;
+
+  const scoreBadge = detail.score_estimated
+    ? `<span class="badge badge-fn">estimated</span>`
+    : `<span class="muted small">direct CRS</span>`;
 
   $("#drawerBody").innerHTML = `
     <div style="margin-bottom:12px;">
       <span class="badge badge-${detail.outcome.toLowerCase()}">${esc(detail.outcome)}</span>
       <span class="badge badge-neutral">Inbound Score: ${detail.inbound_anomaly_score}</span>
+      ${scoreBadge}
+      ${detail.classification_reason ? `<div class="muted small mono" style="margin-top:6px;">reason: ${esc(detail.classification_reason)}</div>` : ""}
     </div>
     <div class="kv-grid">
       <div class="kv-item"><span>Baseline Status / Latency</span><strong>${detail.baseline_status ?? "—"} · ${fmtMs(detail.baseline_latency_ms)}</strong></div>
@@ -434,6 +513,27 @@ async function runDiff() {
     .join("");
 
   const rc = d.request_changes;
+  const ed = d.exclusions_diff || {};
+  const renderUnifiedDiff = (lines) => {
+    if (!lines || !lines.length) return `<div class="muted small">No exclusion file line changes.</div>`;
+    const body = lines
+      .map((line) => {
+        const cls = line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@")
+          ? "diff-hdr"
+          : line.startsWith("+")
+            ? "diff-add"
+            : line.startsWith("-")
+              ? "diff-rem"
+              : "";
+        return `<span class="${cls}">${esc(line)}</span>`;
+      })
+      .join("\n");
+    return `<pre class="code-block">${body}</pre>`;
+  };
+  const exclDiffHtml = ((ed.before_crs && ed.before_crs.length) || (ed.after_crs && ed.after_crs.length))
+    ? `<div class="card"><h2>Applied Exclusion File Diff</h2>${ed.before_crs?.length ? `<h3>REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf</h3>${renderUnifiedDiff(ed.before_crs)}` : ""}${ed.after_crs?.length ? `<h3>RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf</h3>${renderUnifiedDiff(ed.after_crs)}` : ""}</div>`
+    : "";
+
   $("#diffContent").innerHTML = `
     <div class="kpi-grid">
       <div class="kpi-card"><div class="kpi-label">Detection Δ</div><div class="kpi-value">${fmtDelta(md.detection_rate.delta, true, false)}</div><div class="kpi-sub">${fmtPct(md.detection_rate.before)} → ${fmtPct(md.detection_rate.after)}</div></div>
@@ -457,6 +557,7 @@ async function runDiff() {
         </div>
       </div>
     </div>
+    ${exclDiffHtml}
 
     <div class="card">
       <h2>Per-Request Regressions &amp; Improvements</h2>
@@ -476,6 +577,7 @@ async function selectRun(runId) {
   renderAttackChart(state.activeRun);
   renderLatencyChart(state.activeRun);
   renderTopFpRules(state.activeRun);
+  renderPlAndRuleMetrics(state.activeRun);
   renderHistory();
   populateCategoryFilter(state.activeRun);
   await Promise.all([loadRequests(), loadExclusions()]);

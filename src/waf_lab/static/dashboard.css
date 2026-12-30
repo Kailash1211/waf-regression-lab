@@ -234,10 +234,16 @@ select:focus, input:focus { border-color: var(--accent); }
 .badge-tn { background: rgba(142, 160, 186, 0.16); color: #cbd5e1; }
 .badge-fp { background: var(--red-dim); color: var(--red); }
 .badge-fn { background: var(--amber-dim); color: var(--amber); }
+.badge-error { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+.badge-inconclusive { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; }
 .badge-neutral { background: var(--accent-dim); color: var(--accent); }
 .badge-low { background: var(--green-dim); color: var(--green); }
 .badge-medium { background: var(--amber-dim); color: var(--amber); }
 .badge-high { background: var(--red-dim); color: var(--red); }
+
+.diff-add { color: #34d399; }
+.diff-rem { color: #fb7185; }
+.diff-hdr { color: #38bdf8; }
 
 .rule-pill {
   display: inline-block;

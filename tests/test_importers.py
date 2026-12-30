@@ -80,7 +80,14 @@ def test_import_access_log_handles_combined_json_and_malformed(tmp_path: Path) -
     )
 
     items, stats = import_access_log_file(log_file)
-    assert stats == {"seen": 4, "imported": 2, "skipped_static": 1, "skipped_malformed": 1, "redacted_fields": 0}
+    assert stats == {
+        "seen": 4,
+        "imported": 2,
+        "skipped_static": 1,
+        "skipped_malformed": 1,
+        "redacted_fields": 0,
+        "missing_body_warnings": 0,
+    }
     assert items[0].method == "GET"
     assert items[0].path == "/api/products"
     assert items[0].query == {"category": "audio"}

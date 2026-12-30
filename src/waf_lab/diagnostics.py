@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -74,7 +75,7 @@ _FAILURE_PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
     (
         re.compile(r"(permission denied.*(audit|modsec|log))|((audit|modsec|log).*permission denied)", re.I),
         "Audit log directory is not writable by the container's nginx user.",
-        "On Linux/macOS run `chmod -R 777 lab/waf/logs` (or chown to container nginx UID 101) and restart.",
+        "On Linux/macOS ensure lab/waf/logs is owned by container nginx UID 101 (e.g. `sudo chown 101:101 lab/waf/logs && chmod 750 lab/waf/logs`) and restart.",
     ),
     (
         re.compile(r"host not found in upstream|could not resolve.*app", re.I),
@@ -283,6 +284,228 @@ def diagnose_waf_failure(project_dir: Path = Path("."), error_output: str = "", 
         waf_log_excerpt=waf_logs.strip()[-2000:],
         app_log_excerpt=app_logs.strip()[-1000:],
     )
+
+
+def read_exclusion_file_snapshot(path: Path) -> tuple[list[str], str, str]:
+    """Read a ModSecurity exclusion file and return (summary_rule_ids, sha256_hex, active_text)."""
+    if not path.is_file():
+        return [], "", ""
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    active_lines = [line.rstrip() for line in raw.splitlines() if line.strip() and not line.strip().startswith("#")]
+    active_text = "\n".join(active_lines)
+    digest = hashlib.sha256(active_text.encode("utf-8")).hexdigest()[:16] if active_text else hashlib.sha256(b"").hexdigest()[:16]
+
+    rule_ids = re.findall(r"\bid:(\d+)", active_text)
+    remove_ids = re.findall(r"ruleRemove(?:Target)?ById=(\d+)", active_text)
+    sec_remove = re.findall(r"SecRuleRemoveById\s+(\d+)", active_text, re.I)
+    summary = []
+    for rid in rule_ids:
+        summary.append(f"rule:{rid}")
+    for rid in sorted(set(remove_ids + sec_remove)):
+        summary.append(f"excludes:{rid}")
+    if not summary and active_lines:
+        summary = active_lines[:10]
+    return summary, digest, active_text
+
+
+def inspect_running_waf_container(container_name: str = "waf-lab-proxy") -> dict[str, Any] | None:
+    """Inspect live Docker container env, image digest, CRS version, and mounted exclusions."""
+    if not shutil.which("docker"):
+        return None
+    try:
+        proc = _run_cmd(["docker", "inspect", container_name], timeout=10)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        items = json.loads(proc.stdout)
+        if not items or not isinstance(items, list):
+            return None
+        info = items[0]
+        cfg = info.get("Config") or {}
+        env_map: dict[str, str] = {}
+        for entry in cfg.get("Env") or []:
+            if "=" in entry:
+                k, v = entry.split("=", 1)
+                env_map[k] = v
+
+        image_ref = str(cfg.get("Image") or "")
+        image_id = str(info.get("Image") or "")
+        repo_digest = ""
+        img_proc = _run_cmd(["docker", "image", "inspect", image_id, "--format", "{{json .RepoDigests}}"], timeout=10)
+        if img_proc.returncode == 0 and img_proc.stdout.strip():
+            try:
+                digests = json.loads(img_proc.stdout.strip())
+                if isinstance(digests, list) and digests:
+                    repo_digest = str(digests[0])
+            except json.JSONDecodeError:
+                pass
+
+        crs_version = ""
+        ver_proc = _run_cmd(
+            [
+                "docker",
+                "exec",
+                container_name,
+                "sh",
+                "-c",
+                "grep -m1 -oE \"ver:'OWASP_CRS/[0-9]+\\.[0-9]+\\.[0-9]+'\" /etc/modsecurity.d/owasp-crs/rules/REQUEST-901-INITIALIZATION.conf 2>/dev/null || grep -m1 -oE \"OWASP CRS ver\\.[0-9]+\\.[0-9]+\\.[0-9]+\" /etc/modsecurity.d/owasp-crs/crs-setup.conf 2>/dev/null || true",
+            ],
+            timeout=10,
+        )
+        if ver_proc.returncode == 0 and ver_proc.stdout.strip():
+            m = re.search(r"(\d+\.\d+\.\d+)", ver_proc.stdout.strip())
+            crs_version = m.group(1) if m else ver_proc.stdout.strip()
+
+        before_content = ""
+        after_content = ""
+        for target_var, remote_path in (
+            ("before", "/etc/modsecurity.d/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf"),
+            ("after", "/etc/modsecurity.d/owasp-crs/rules/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf"),
+        ):
+            rp = _run_cmd(["docker", "exec", container_name, "cat", remote_path], timeout=10)
+            if rp.returncode == 0:
+                if target_var == "before":
+                    before_content = rp.stdout
+                else:
+                    after_content = rp.stdout
+
+        return {
+            "container_name": container_name,
+            "image": image_ref,
+            "image_digest": repo_digest or image_id,
+            "crs_version": crs_version,
+            "env": env_map,
+            "before_crs_raw": before_content,
+            "after_crs_raw": after_content,
+        }
+    except Exception:
+        return None
+
+
+def _parse_active_exclusion_text(raw: str) -> tuple[list[str], str, str]:
+    active_lines = [line.rstrip() for line in raw.splitlines() if line.strip() and not line.strip().startswith("#")]
+    active_text = "\n".join(active_lines)
+    digest = hashlib.sha256(active_text.encode("utf-8")).hexdigest()[:16]
+    rule_ids = re.findall(r"\bid:(\d+)", active_text)
+    remove_ids = re.findall(r"ruleRemove(?:Target)?ById=(\d+)", active_text)
+    sec_remove = re.findall(r"SecRuleRemoveById\s+(\d+)", active_text, re.I)
+    summary = [f"rule:{rid}" for rid in rule_ids] + [f"excludes:{rid}" for rid in sorted(set(remove_ids + sec_remove))]
+    if not summary and active_lines:
+        summary = active_lines[:10]
+    return summary, digest, active_text
+
+
+def build_effective_waf_config(
+    *,
+    config_id: str,
+    requested_pl: int | None = None,
+    requested_crs_version: str = "4.32.0",
+    requested_inbound_threshold: int | None = None,
+    requested_outbound_threshold: int | None = None,
+    requested_allowed_methods: str | None = None,
+    rules_dir: Path = Path("lab/waf/rules"),
+    container_name: str = "waf-lab-proxy",
+    verify_container: bool = True,
+) -> dict[str, Any]:
+    """Build effective WAF config snapshot from mounted files and (when available) live container."""
+    warnings: list[str] = []
+    verified = False
+
+    before_path = rules_dir / "REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf"
+    after_path = rules_dir / "RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf"
+    b_summary, b_sha, b_text = read_exclusion_file_snapshot(before_path)
+    a_summary, a_sha, a_text = read_exclusion_file_snapshot(after_path)
+
+    engine = "nginx-modsecurity-v3"
+    waf_image = "owasp/modsecurity-crs:nginx"
+    waf_image_digest = ""
+    crs_version = requested_crs_version
+    blocking_pl = requested_pl or 1
+    detection_pl = requested_pl or 1
+    inbound_thr = requested_inbound_threshold if requested_inbound_threshold is not None else 5
+    outbound_thr = requested_outbound_threshold if requested_outbound_threshold is not None else 4
+    rule_engine = "On"
+    audit_engine = "On"
+    allowed_methods = requested_allowed_methods or "GET HEAD POST PUT PATCH DELETE OPTIONS"
+
+    live = inspect_running_waf_container(container_name) if verify_container else None
+    if live:
+        verified = True
+        env = live["env"]
+        waf_image = live["image"] or waf_image
+        waf_image_digest = live["image_digest"]
+        if "apache" in waf_image.lower():
+            engine = "apache-modsecurity-v3"
+        if live["crs_version"]:
+            crs_version = live["crs_version"]
+
+        live_bpl = env.get("BLOCKING_PARANOIA")
+        live_dpl = env.get("DETECTION_PARANOIA")
+        live_in = env.get("ANOMALY_INBOUND")
+        live_out = env.get("ANOMALY_OUTBOUND")
+        live_re = env.get("MODSEC_RULE_ENGINE")
+        live_ae = env.get("MODSEC_AUDIT_ENGINE")
+        live_methods = env.get("ALLOWED_METHODS")
+
+        if live_bpl and live_bpl.isdigit():
+            actual_bpl = int(live_bpl)
+            if requested_pl is not None and requested_pl != actual_bpl:
+                warnings.append(f"Requested PL={requested_pl} differs from running container BLOCKING_PARANOIA={actual_bpl}; recorded actual container value.")
+            blocking_pl = actual_bpl
+        if live_dpl and live_dpl.isdigit():
+            detection_pl = int(live_dpl)
+        if live_in and live_in.isdigit():
+            actual_in = int(live_in)
+            if requested_inbound_threshold is not None and requested_inbound_threshold != actual_in:
+                warnings.append(f"Requested inbound threshold={requested_inbound_threshold} differs from container ANOMALY_INBOUND={actual_in}; recorded actual container value.")
+            inbound_thr = actual_in
+        if live_out and live_out.isdigit():
+            actual_out = int(live_out)
+            if requested_outbound_threshold is not None and requested_outbound_threshold != actual_out:
+                warnings.append(f"Requested outbound threshold={requested_outbound_threshold} differs from container ANOMALY_OUTBOUND={actual_out}; recorded actual container value.")
+            outbound_thr = actual_out
+        if live_re:
+            rule_engine = live_re
+        if live_ae:
+            audit_engine = live_ae
+        if live_methods:
+            if requested_allowed_methods is not None and requested_allowed_methods.strip() != live_methods.strip():
+                warnings.append(f"Requested ALLOWED_METHODS differs from container value '{live_methods}'; recorded actual container value.")
+            allowed_methods = live_methods
+
+        # Always capture exclusion content actually mounted inside the running container!
+        cb_sum, cb_sha, cb_text = _parse_active_exclusion_text(live.get("before_crs_raw", ""))
+        ca_sum, ca_sha, ca_text = _parse_active_exclusion_text(live.get("after_crs_raw", ""))
+        if b_sha and cb_sha and b_sha != cb_sha:
+            warnings.append("Host REQUEST-900 exclusion file differs from container copy (run `waf-lab up --recreate`).")
+        if a_sha and ca_sha and a_sha != ca_sha:
+            warnings.append("Host RESPONSE-999 exclusion file differs from container copy (run `waf-lab up --recreate`).")
+        b_summary, b_sha, b_text = cb_sum, cb_sha, cb_text
+        a_summary, a_sha, a_text = ca_sum, ca_sha, ca_text
+    elif verify_container:
+        warnings.append(f"Could not inspect running container '{container_name}'; recorded requested/host settings without live verification.")
+
+    return {
+        "config_id": config_id,
+        "engine": engine,
+        "waf_image": waf_image,
+        "waf_image_digest": waf_image_digest,
+        "crs_version": crs_version,
+        "blocking_paranoia_level": blocking_pl,
+        "detection_paranoia_level": detection_pl,
+        "inbound_anomaly_threshold": inbound_thr,
+        "outbound_anomaly_threshold": outbound_thr,
+        "rule_engine": rule_engine,
+        "audit_engine": audit_engine,
+        "exclusions_before_crs": b_summary,
+        "exclusions_after_crs": a_summary,
+        "exclusions_before_crs_sha256": b_sha,
+        "exclusions_after_crs_sha256": a_sha,
+        "exclusions_before_crs_content": b_text,
+        "exclusions_after_crs_content": a_text,
+        "allowed_methods": allowed_methods,
+        "verified_against_container": verified,
+        "verification_warnings": warnings,
+    }
 
 
 def checks_to_dict(checks: list[CheckResult]) -> list[dict[str, Any]]:

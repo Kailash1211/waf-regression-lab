@@ -57,12 +57,43 @@
           </div>
         </div>
 
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h2>Top False-Positive Rules</h2>
+              <span class="muted">Click a rule to filter Requests</span>
+            </div>
+            <div id="topFpRules"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h2>Paranoia-Level Breakdown</h2>
+              <span id="auditCoverageBadge" class="badge badge-neutral"></span>
+            </div>
+            <div id="plBreakdown"></div>
+          </div>
+        </div>
+
         <div class="card">
           <div class="card-header">
-            <h2>Top False-Positive Rules</h2>
-            <span class="muted">Click a rule to filter Requests</span>
+            <h2>Rule-Level Metrics</h2>
+            <span class="muted">Matches, True Positives, and False Positives per CRS Rule</span>
           </div>
-          <div id="topFpRules"></div>
+          <div class="table-scroll">
+            <table class="data-table clickable" id="ruleMetricsTable">
+              <thead>
+                <tr>
+                  <th>Rule ID</th>
+                  <th>PL</th>
+                  <th>Matches</th>
+                  <th>TP</th>
+                  <th>FP</th>
+                  <th>Message</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
         </div>
 
         <div class="card">
@@ -101,6 +132,8 @@
               <button class="chip chip-fn" data-outcome="FN">FN</button>
               <button class="chip chip-tp" data-outcome="TP">TP</button>
               <button class="chip chip-tn" data-outcome="TN">TN</button>
+              <button class="chip chip-err" data-outcome="ERROR">ERROR</button>
+              <button class="chip chip-inc" data-outcome="INCONCLUSIVE">INCONCLUSIVE</button>
             </div>
             <select id="categoryFilter" aria-label="Filter by category">
               <option value="">All categories</option>

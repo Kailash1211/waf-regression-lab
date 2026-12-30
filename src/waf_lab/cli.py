@@ -14,6 +14,7 @@ from .analysis import diff_runs, suggest_exclusions
 from .corpus_builder import build_all
 from .dashboard import create_app, validate_bind_security
 from .diagnostics import (
+    build_effective_waf_config,
     checks_to_dict,
     configure_logging,
     diagnose_waf_failure,
@@ -114,15 +115,20 @@ def _cmd_run(args: argparse.Namespace, log) -> int:
             log.error("Corpus file not found: %s", p)
             return EXIT_RUNTIME_ERROR
 
-    config = WafConfig(
+    effective_dict = build_effective_waf_config(
         config_id=args.config_id or f"crs-pl{args.paranoia_level}",
-        crs_version=args.crs_version,
-        blocking_paranoia_level=args.paranoia_level,
-        detection_paranoia_level=args.paranoia_level,
-        inbound_anomaly_threshold=args.inbound_threshold,
-        outbound_anomaly_threshold=args.outbound_threshold,
-        allowed_methods=args.allowed_methods,
+        requested_pl=args.paranoia_level,
+        requested_crs_version=args.crs_version,
+        requested_inbound_threshold=args.inbound_threshold,
+        requested_outbound_threshold=args.outbound_threshold,
+        requested_allowed_methods=args.allowed_methods,
+        rules_dir=args.rules_dir,
+        container_name=args.container_name,
+        verify_container=not args.no_verify_container,
     )
+    config = WafConfig.model_validate(effective_dict)
+    for warn in config.verification_warnings:
+        log.warning("Config verification: %s", warn)
 
     try:
         record, out_file, malformed_lines = run_replay(
@@ -147,12 +153,36 @@ def _cmd_run(args: argparse.Namespace, log) -> int:
 
     s = record.summary
     gate_failures: list[str] = []
-    if args.min_dr is not None and s.detection_rate is not None and s.detection_rate < args.min_dr:
-        gate_failures.append(f"detection_rate {s.detection_rate:.4f} < min_dr {args.min_dr:.4f}")
-    if args.max_fpr is not None and s.false_positive_rate is not None and s.false_positive_rate > args.max_fpr:
-        gate_failures.append(f"false_positive_rate {s.false_positive_rate:.4f} > max_fpr {args.max_fpr:.4f}")
-    if args.strict_audit and s.audit_unmatched_requests > 0:
-        gate_failures.append(f"audit_unmatched_requests {s.audit_unmatched_requests} > 0")
+    any_gate = any(
+        [
+            args.min_dr is not None,
+            args.max_fpr is not None,
+            args.strict_audit,
+            args.fail_on_config_mismatch,
+        ]
+    )
+    if args.min_dr is not None:
+        if s.valid_attacks_total == 0 or s.detection_rate is None:
+            gate_failures.append("valid_attacks_total is 0 (cannot evaluate min_dr)")
+        elif s.detection_rate < args.min_dr:
+            gate_failures.append(f"detection_rate {s.detection_rate:.4f} < min_dr {args.min_dr:.4f}")
+    if args.max_fpr is not None:
+        if s.valid_benign_total == 0 or s.false_positive_rate is None:
+            gate_failures.append("valid_benign_total is 0 (cannot evaluate max_fpr)")
+        elif s.false_positive_rate > args.max_fpr:
+            gate_failures.append(f"false_positive_rate {s.false_positive_rate:.4f} > max_fpr {args.max_fpr:.4f}")
+    if args.strict_audit:
+        if s.audit_unmatched_requests > 0:
+            gate_failures.append(f"audit_unmatched_requests {s.audit_unmatched_requests} > 0")
+        if malformed_lines > 0:
+            gate_failures.append(f"malformed_audit_lines {malformed_lines} > 0")
+    if (any_gate or args.fail_on_errors) and not args.allow_inconclusive:
+        if s.errors_count > 0:
+            gate_failures.append(f"errors_count {s.errors_count} > 0")
+        if s.inconclusive_count > 0:
+            gate_failures.append(f"inconclusive_count {s.inconclusive_count} > 0")
+    if args.fail_on_config_mismatch and config.verification_warnings:
+        gate_failures.append("container config verification warnings present")
 
     if args.json:
         print(
@@ -162,6 +192,7 @@ def _cmd_run(args: argparse.Namespace, log) -> int:
                     "config_hash": record.config.get("config_hash"),
                     "output_file": str(out_file),
                     "malformed_audit_lines": malformed_lines,
+                    "verification_warnings": config.verification_warnings,
                     "ci_passed": not gate_failures,
                     "gate_failures": gate_failures,
                     "summary": s.model_dump(mode="json"),
@@ -175,7 +206,7 @@ def _cmd_run(args: argparse.Namespace, log) -> int:
             print("\nCI GATE FAILED:")
             for g in gate_failures:
                 print(f"  - {g}")
-        elif args.min_dr is not None or args.max_fpr is not None or args.strict_audit:
+        elif any_gate:
             print("\nCI GATE PASSED")
 
     return EXIT_GATE_FAIL if gate_failures else EXIT_OK
@@ -334,7 +365,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--timeout", type=float, default=10.0)
     p_run.add_argument("--min-dr", type=float, default=None, help="Fail (exit 1) if detection rate < value (0.0-1.0).")
     p_run.add_argument("--max-fpr", type=float, default=None, help="Fail (exit 1) if false positive rate > value (0.0-1.0).")
-    p_run.add_argument("--strict-audit", action="store_true", help="Fail (exit 1) if any request lacks an audit log match.")
+    p_run.add_argument("--rules-dir", type=Path, default=Path("lab/waf/rules"))
+    p_run.add_argument("--container-name", default="waf-lab-proxy")
+    p_run.add_argument("--no-verify-container", action="store_true")
+    p_run.add_argument("--fail-on-config-mismatch", action="store_true")
+    p_run.add_argument("--fail-on-errors", action="store_true")
+    p_run.add_argument("--allow-inconclusive", action="store_true")
+    p_run.add_argument("--strict-audit", action="store_true", help="Fail (exit 1) if any request lacks an audit log match or lines are malformed.")
     p_run.add_argument("--json", action="store_true")
 
     p_diff = sub.add_parser("diff", help="Compare two runs (config diff + regressions).")

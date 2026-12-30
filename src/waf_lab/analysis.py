@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import difflib
 from typing import Any
 
 SCORE_ONLY_RULE_IDS = {"949110", "959100", "980130", "980140"}
@@ -9,6 +10,7 @@ _CONFIG_DIFF_FIELDS = [
     "config_id",
     "config_hash",
     "engine",
+    "waf_image_digest",
     "crs_version",
     "blocking_paranoia_level",
     "detection_paranoia_level",
@@ -17,8 +19,11 @@ _CONFIG_DIFF_FIELDS = [
     "rule_engine",
     "audit_engine",
     "allowed_methods",
+    "exclusions_before_crs_sha256",
+    "exclusions_after_crs_sha256",
     "exclusions_before_crs",
     "exclusions_after_crs",
+    "verified_against_container",
 ]
 
 
@@ -88,7 +93,36 @@ def diff_runs(base_run: dict[str, Any], target_run: dict[str, Any]) -> dict[str,
             "after": sum_b.get("p95_overhead_ms"),
             "delta": _delta(sum_a.get("p95_overhead_ms"), sum_b.get("p95_overhead_ms")),
         },
+        "errors_count": {
+            "before": sum_a.get("errors_count", 0),
+            "after": sum_b.get("errors_count", 0),
+            "delta": _delta(sum_a.get("errors_count", 0), sum_b.get("errors_count", 0)),
+        },
+        "inconclusive_count": {
+            "before": sum_a.get("inconclusive_count", 0),
+            "after": sum_b.get("inconclusive_count", 0),
+            "delta": _delta(sum_a.get("inconclusive_count", 0), sum_b.get("inconclusive_count", 0)),
+        },
     }
+
+    before_excl_diff = list(
+        difflib.unified_diff(
+            (cfg_a.get("exclusions_before_crs_content") or "").splitlines(),
+            (cfg_b.get("exclusions_before_crs_content") or "").splitlines(),
+            fromfile="before:REQUEST-900",
+            tofile="after:REQUEST-900",
+            lineterm="",
+        )
+    )
+    after_excl_diff = list(
+        difflib.unified_diff(
+            (cfg_a.get("exclusions_after_crs_content") or "").splitlines(),
+            (cfg_b.get("exclusions_after_crs_content") or "").splitlines(),
+            fromfile="before:RESPONSE-999",
+            tofile="after:RESPONSE-999",
+            lineterm="",
+        )
+    )
 
     cats_a = sum_a.get("by_category") or {}
     cats_b = sum_b.get("by_category") or {}
@@ -165,6 +199,10 @@ def diff_runs(base_run: dict[str, Any], target_run: dict[str, Any]) -> dict[str,
         "only_in_base": len(set(map_a) - set(map_b)),
         "only_in_target": len(set(map_b) - set(map_a)),
         "config_diff": config_diff,
+        "exclusions_diff": {
+            "before_crs": before_excl_diff,
+            "after_crs": after_excl_diff,
+        },
         "metric_deltas": metric_deltas,
         "category_deltas": category_deltas,
         "request_changes": {

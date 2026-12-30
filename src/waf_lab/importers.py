@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -37,15 +39,21 @@ SKIP_HEADERS = {
     "transfer-encoding",
     "upgrade-insecure-requests",
 }
-AUTH_HEADERS = {"authorization", "cookie", "x-api-key", "proxy-authorization"}
+AUTH_HEADERS = {"authorization", "cookie", "x-api-key", "x-auth-token", "proxy-authorization", "x-csrf-token"}
 
 SENSITIVE_KEY_RE = re.compile(
-    r"(pass(word|wd)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|cvv|cvc|ssn|card[_-]?number|credit[_-]?card|iban|session[_-]?id|csrf)",
+    r"(pass(word|wd|phrase)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|cvv|cvc|ssn|card[_-]?number|credit[_-]?card|iban|session([_-]?id)?|sid|csrf|xsrf|auth(entication)?|sig(nature)?)",
     re.I,
 )
+_PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S)
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
 _BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{10,}", re.I)
+_BASIC_RE = re.compile(r"\bBasic\s+[A-Za-z0-9+/=]{8,}", re.I)
 _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+_GITHUB_TOK_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
+_SLACK_TOK_RE = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")
+_STRIPE_KEY_RE = re.compile(r"\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b")
+_URL_USERINFO_RE = re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@", re.I)
 _EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 _CARD_RE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
 
@@ -58,16 +66,32 @@ _ACCESS_LOG_RE = re.compile(
 )
 
 
+def _restrict_file_mode(path: Path) -> None:
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
 def _redact_string(value: str) -> tuple[str, int]:
     count = 0
     for pattern, repl in (
+        (_PEM_RE, "[REDACTED_PRIVATE_KEY]"),
         (_JWT_RE, "[REDACTED_JWT]"),
         (_BEARER_RE, "Bearer [REDACTED_TOKEN]"),
+        (_BASIC_RE, "Basic [REDACTED_CREDENTIALS]"),
         (_AWS_KEY_RE, "[REDACTED_AWS_KEY]"),
+        (_GITHUB_TOK_RE, "[REDACTED_GITHUB_TOKEN]"),
+        (_SLACK_TOK_RE, "[REDACTED_SLACK_TOKEN]"),
+        (_STRIPE_KEY_RE, "[REDACTED_STRIPE_KEY]"),
         (_CARD_RE, "[REDACTED_CARD]"),
     ):
         value, n = pattern.subn(repl, value)
         count += n
+
+    value, ui_n = _URL_USERINFO_RE.subn(r"\1[REDACTED]:[REDACTED]@", value)
+    count += ui_n
 
     def _mask_email(m: re.Match[str]) -> str:
         nonlocal count
@@ -84,7 +108,7 @@ def _redact_string(value: str) -> tuple[str, int]:
 
 
 def redact_sensitive_value(value: Any, key_name: str = "") -> tuple[Any, int]:
-    """Recursively redact secrets, tokens, payment numbers, and real emails."""
+    """Recursively redact secrets, tokens, payment numbers, URL credentials, and real emails."""
     if key_name and SENSITIVE_KEY_RE.search(key_name):
         return "[REDACTED]", 1
     if isinstance(value, dict):
@@ -99,9 +123,15 @@ def redact_sensitive_value(value: Any, key_name: str = "") -> tuple[Any, int]:
         total = 0
         out_list = []
         for item in value:
-            redacted, n = redact_sensitive_value(item)
-            out_list.append(redacted)
-            total += n
+            if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str):
+                rk, rv = item[0], item[1]
+                red_v, n = redact_sensitive_value(rv, key_name=rk)
+                out_list.append([rk, red_v] if isinstance(item, list) else (rk, red_v))
+                total += n
+            else:
+                redacted, n = redact_sensitive_value(item)
+                out_list.append(redacted)
+                total += n
         return out_list, total
     if isinstance(value, str):
         return _redact_string(value)
@@ -113,11 +143,32 @@ def _is_static_path(path: str) -> bool:
     return any(lower.endswith(ext) for ext in STATIC_EXTENSIONS)
 
 
-def _parse_query_map(query_string: str) -> dict[str, str]:
+def _parse_query_pairs(query_string: str) -> list[tuple[str, str]]:
+    return [(k, v) for k, v in parse_qsl(query_string, keep_blank_values=True)]
+
+
+def _pairs_to_compat_dict(pairs: list[tuple[str, str]]) -> dict[str, str]:
     result: dict[str, str] = {}
-    for k, v in parse_qsl(query_string, keep_blank_values=True):
+    for k, v in pairs:
         result[k] = v
     return result
+
+
+def _slug_prefix(name: str, source_bytes: bytes) -> str:
+    safe = re.sub(r"[^a-zA-Z0-9]+", "-", name).strip("-").lower()[:24] or "imp"
+    digest = hashlib.sha256(source_bytes).hexdigest()[:6]
+    return f"{safe}-{digest}"
+
+
+def _read_text_utf8_strict(path: Path) -> tuple[str, bytes]:
+    if not path.is_file():
+        raise ValueError(f"Input file not found: {path}")
+    raw_bytes = path.read_bytes()
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Input file '{path}' is not valid UTF-8 text: {exc}") from exc
+    return text, raw_bytes
 
 
 def import_har_file(
@@ -131,9 +182,19 @@ def import_har_file(
     max_requests: int | None = None,
 ) -> tuple[list[CorpusRequest], dict[str, int]]:
     har_path = Path(path)
-    data = json.loads(har_path.read_text(encoding="utf-8"))
-    entries = ((data.get("log") or {}).get("entries")) or []
+    text, raw_bytes = _read_text_utf8_strict(har_path)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid HAR JSON in '{har_path}': {exc}") from exc
 
+    if not isinstance(data, dict) or not isinstance(data.get("log"), dict):
+        raise ValueError(f"Malformed HAR file '{har_path}': expected top-level object with 'log' object.")
+    entries = data["log"].get("entries")
+    if not isinstance(entries, list):
+        raise ValueError(f"Malformed HAR file '{har_path}': 'log.entries' must be a list.")
+
+    id_prefix = _slug_prefix(corpus_name, raw_bytes)
     requests: list[CorpusRequest] = []
     stats = {"seen": 0, "imported": 0, "skipped_static": 0, "skipped_malformed": 0, "redacted_fields": 0}
 
@@ -141,8 +202,13 @@ def import_har_file(
         if max_requests is not None and len(requests) >= max_requests:
             break
         stats["seen"] += 1
+        if not isinstance(entry, dict):
+            stats["skipped_malformed"] += 1
+            continue
         try:
             req_obj = entry["request"]
+            if not isinstance(req_obj, dict):
+                raise TypeError("request is not an object")
             method = str(req_obj["method"]).upper()
             raw_url = str(req_obj["url"])
         except (KeyError, TypeError):
@@ -150,15 +216,26 @@ def import_har_file(
             continue
 
         parsed = urlparse(raw_url)
+        if parsed.scheme and parsed.scheme.lower() not in ("http", "https"):
+            stats["skipped_malformed"] += 1
+            continue
         req_path = parsed.path or "/"
+        if not req_path.startswith("/"):
+            req_path = "/" + req_path
         if not include_static and _is_static_path(req_path):
             stats["skipped_static"] += 1
             continue
 
-        query = _parse_query_map(parsed.query)
-        for qitem in req_obj.get("queryString") or []:
-            if isinstance(qitem, dict) and qitem.get("name"):
-                query[str(qitem["name"])] = str(qitem.get("value", ""))
+        # Preserve exact duplicate query parameter names and ordering.
+        # Prefer HAR queryString when populated; otherwise fall back to URL query.
+        har_qs = req_obj.get("queryString")
+        query_pairs: list[tuple[str, str]] = []
+        if isinstance(har_qs, list) and har_qs:
+            for qitem in har_qs:
+                if isinstance(qitem, dict) and qitem.get("name"):
+                    query_pairs.append((str(qitem["name"]), str(qitem.get("value", ""))))
+        else:
+            query_pairs = _parse_query_pairs(parsed.query)
 
         headers: dict[str, str] = {}
         content_type: str | None = None
@@ -183,40 +260,47 @@ def import_har_file(
         if isinstance(post_data, dict):
             if not content_type and post_data.get("mimeType"):
                 content_type = str(post_data["mimeType"])
-            text = post_data.get("text")
-            if isinstance(text, str) and text != "":
+            body_text = post_data.get("text")
+            if isinstance(body_text, str) and body_text != "":
                 if content_type and "json" in content_type.lower():
                     try:
-                        parsed_body = json.loads(text)
-                        body = parsed_body if isinstance(parsed_body, dict) else text
+                        parsed_body = json.loads(body_text)
+                        body = parsed_body if isinstance(parsed_body, dict) else body_text
                     except json.JSONDecodeError:
-                        body = text
+                        body = body_text
                 else:
-                    body = text
+                    body = body_text
 
         if redact_pii:
-            query, n_q = redact_sensitive_value(query)
+            red_pairs: list[tuple[str, str]] = []
+            for qk, qv in query_pairs:
+                new_v, n_q = redact_sensitive_value(qv, key_name=qk)
+                red_pairs.append((qk, str(new_v)))
+                stats["redacted_fields"] += n_q
+            query_pairs = red_pairs
             headers, n_h = redact_sensitive_value(headers)
             body, n_b = redact_sensitive_value(body)
-            stats["redacted_fields"] += n_q + n_h + n_b
+            stats["redacted_fields"] += n_h + n_b
 
-        resp_status = (entry.get("response") or {}).get("status")
+        resp_status = (entry.get("response") or {}).get("status") if isinstance(entry.get("response"), dict) else None
         expected_status = int(resp_status) if isinstance(resp_status, int) and resp_status > 0 else 200
 
         idx = len(requests) + 1
         requests.append(
             CorpusRequest(
-                id=f"har-{idx:04d}",
+                id=f"{id_prefix}-har-{idx:04d}",
                 corpus=corpus_name,
                 label=default_label,
                 category="imported",
                 method=method,
                 path=req_path,
-                query=query,
+                query=_pairs_to_compat_dict(query_pairs),
+                query_params=query_pairs,
                 headers=headers,
                 body=body,
                 content_type=content_type,
                 expected_app_status=expected_status,
+                body_available=True,
                 source=f"har-import:{har_path.name}",
                 tags=["imported", "har"],
                 notes=f"Imported from {har_path.name}",
@@ -237,10 +321,19 @@ def import_access_log_file(
     max_requests: int | None = None,
 ) -> tuple[list[CorpusRequest], dict[str, int]]:
     log_path = Path(path)
-    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    text, raw_bytes = _read_text_utf8_strict(log_path)
+    lines = text.splitlines()
 
+    id_prefix = _slug_prefix(corpus_name, raw_bytes)
     requests: list[CorpusRequest] = []
-    stats = {"seen": 0, "imported": 0, "skipped_static": 0, "skipped_malformed": 0, "redacted_fields": 0}
+    stats = {
+        "seen": 0,
+        "imported": 0,
+        "skipped_static": 0,
+        "skipped_malformed": 0,
+        "redacted_fields": 0,
+        "missing_body_warnings": 0,
+    }
 
     for line in lines:
         if max_requests is not None and len(requests) >= max_requests:
@@ -258,18 +351,21 @@ def import_access_log_file(
         if stripped.startswith("{"):
             try:
                 obj = json.loads(stripped)
-                method = str(obj.get("method") or obj.get("request_method") or "").upper()
-                target = str(obj.get("uri") or obj.get("request_uri") or obj.get("path") or "")
-                raw_status = obj.get("status")
-                if raw_status is not None and str(raw_status).isdigit():
-                    status_code = int(raw_status)
-                if obj.get("http_user_agent"):
-                    headers["User-Agent"] = str(obj["http_user_agent"])
-                if obj.get("http_referer") and obj["http_referer"] != "-":
-                    headers["Referer"] = str(obj["http_referer"])
             except json.JSONDecodeError:
                 stats["skipped_malformed"] += 1
                 continue
+            if not isinstance(obj, dict):
+                stats["skipped_malformed"] += 1
+                continue
+            method = str(obj.get("method") or obj.get("request_method") or "").upper()
+            target = str(obj.get("uri") or obj.get("request_uri") or obj.get("path") or "")
+            raw_status = obj.get("status")
+            if raw_status is not None and str(raw_status).isdigit():
+                status_code = int(raw_status)
+            if obj.get("http_user_agent"):
+                headers["User-Agent"] = str(obj["http_user_agent"])
+            if obj.get("http_referer") and obj["http_referer"] != "-":
+                headers["Referer"] = str(obj["http_referer"])
             if not method or not target:
                 stats["skipped_malformed"] += 1
                 continue
@@ -290,31 +386,46 @@ def import_access_log_file(
 
         parsed = urlparse(target)
         req_path = parsed.path or "/"
+        if not req_path.startswith("/"):
+            req_path = "/" + req_path
         if not include_static and _is_static_path(req_path):
             stats["skipped_static"] += 1
             continue
 
-        query = _parse_query_map(parsed.query)
+        query_pairs = _parse_query_pairs(parsed.query)
         if redact_pii:
-            query, n_q = redact_sensitive_value(query)
+            red_pairs: list[tuple[str, str]] = []
+            for qk, qv in query_pairs:
+                new_v, n_q = redact_sensitive_value(qv, key_name=qk)
+                red_pairs.append((qk, str(new_v)))
+                stats["redacted_fields"] += n_q
+            query_pairs = red_pairs
             headers, n_h = redact_sensitive_value(headers)
-            stats["redacted_fields"] += n_q + n_h
+            stats["redacted_fields"] += n_h
+
+        warnings = ["Access logs do not record HTTP request bodies; request payload cannot be reconstructed."]
+        if method in ("POST", "PUT", "PATCH"):
+            warnings.append(f"{method} request imported without its original body.")
+            stats["missing_body_warnings"] += 1
 
         idx = len(requests) + 1
         requests.append(
             CorpusRequest(
-                id=f"log-{idx:04d}",
+                id=f"{id_prefix}-log-{idx:04d}",
                 corpus=corpus_name,
                 label=default_label,
                 category="imported",
                 method=method,
                 path=req_path,
-                query=query,
+                query=_pairs_to_compat_dict(query_pairs),
+                query_params=query_pairs,
                 headers=headers,
                 expected_app_status=status_code,
+                body_available=False,
+                import_warnings=warnings,
                 source=f"log-import:{log_path.name}",
                 tags=["imported", "access-log"],
-                notes=f"Imported from {log_path.name}",
+                notes=f"Imported from {log_path.name} (bodies unavailable in access logs)",
             )
         )
         stats["imported"] += 1
@@ -327,6 +438,7 @@ def write_corpus_jsonl(requests: list[CorpusRequest], output_path: str | Path) -
     out.parent.mkdir(parents=True, exist_ok=True)
     text = "\n".join(r.model_dump_json() for r in requests) + ("\n" if requests else "")
     out.write_text(text, encoding="utf-8")
+    _restrict_file_mode(out)
     return out
 
 
@@ -347,31 +459,36 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--keep-auth-headers", action="store_true")
 
     args = parser.parse_args(argv)
-    if args.format == "har":
-        requests, stats = import_har_file(
-            args.input,
-            default_label=args.label,
-            corpus_name=args.corpus_name,
-            include_static=args.include_static,
-            redact_auth=not args.keep_auth_headers,
-            redact_pii=not args.no_redact_pii,
-            max_requests=args.max_requests,
-        )
-    else:
-        requests, stats = import_access_log_file(
-            args.input,
-            default_label=args.label,
-            corpus_name=args.corpus_name,
-            include_static=args.include_static,
-            redact_pii=not args.no_redact_pii,
-            max_requests=args.max_requests,
-        )
+    try:
+        if args.format == "har":
+            requests, stats = import_har_file(
+                args.input,
+                default_label=args.label,
+                corpus_name=args.corpus_name,
+                include_static=args.include_static,
+                redact_auth=not args.keep_auth_headers,
+                redact_pii=not args.no_redact_pii,
+                max_requests=args.max_requests,
+            )
+        else:
+            requests, stats = import_access_log_file(
+                args.input,
+                default_label=args.label,
+                corpus_name=args.corpus_name,
+                include_static=args.include_static,
+                redact_pii=not args.no_redact_pii,
+                max_requests=args.max_requests,
+            )
+        out = write_corpus_jsonl(requests, args.output)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
-    out = write_corpus_jsonl(requests, args.output)
+    extra = f", missing_body_warnings: {stats['missing_body_warnings']}" if "missing_body_warnings" in stats else ""
     print(
         f"Imported {stats['imported']}/{stats['seen']} requests -> {out} "
         f"(static skipped: {stats['skipped_static']}, malformed: {stats['skipped_malformed']}, "
-        f"redacted: {stats['redacted_fields']})"
+        f"redacted: {stats['redacted_fields']}{extra})"
     )
     return 0
 

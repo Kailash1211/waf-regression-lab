@@ -94,7 +94,7 @@ def create_app(
         auth_password if auth_password is not None else os.environ.get("WAF_LAB_DASHBOARD_PASSWORD", "")
     )
 
-    app = FastAPI(title="WAF Regression Test Lab Dashboard", version="1.1.0")
+    app = FastAPI(title="WAF Regression Test Lab Dashboard", version="1.2.0")
 
     @app.middleware("http")
     async def security_and_auth_middleware(request: Request, call_next) -> Response:
@@ -169,8 +169,14 @@ def create_app(
         item = storage.get_single_result(run_id, request_id)
         if not item:
             raise HTTPException(status_code=404, detail=f"Request '{request_id}' not found in run '{run_id}'")
-        corpus_index = _load_corpus_index(corpora_path)
-        item["request_payload"] = corpus_index.get(request_id)
+        if item.get("request_snapshot") is not None:
+            item["request_payload"] = item["request_snapshot"]
+            item["payload_source"] = "stored_snapshot"
+        else:
+            corpus_index = _load_corpus_index(corpora_path)
+            fallback = corpus_index.get(request_id)
+            item["request_payload"] = fallback
+            item["payload_source"] = "corpus_fallback" if fallback is not None else "unavailable"
         return item
 
     @app.get("/api/runs/{run_id}/exclusions")

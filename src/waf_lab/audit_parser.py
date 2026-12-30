@@ -91,6 +91,8 @@ def parse_audit_entry(entry: dict[str, Any], trace_header: str = "X-Lab-Request-
     inbound_score = 0
     outbound_score = 0
     interrupted = False
+    score_estimated = False
+    has_direct_score_rule = False
 
     for raw_msg in raw_messages:
         if not isinstance(raw_msg, dict):
@@ -101,30 +103,43 @@ def parse_audit_entry(entry: dict[str, Any], trace_header: str = "X-Lab-Request-
         in_match = _INBOUND_SCORE_RE.search(rm.message)
         if in_match:
             inbound_score = max(inbound_score, int(in_match.group(1)))
+            has_direct_score_rule = True
             if rm.rule_id == "949110":
                 interrupted = True
 
         out_match = _OUTBOUND_SCORE_RE.search(rm.message)
         if out_match:
             outbound_score = max(outbound_score, int(out_match.group(1)))
+            has_direct_score_rule = True
             if rm.rule_id == "959100":
                 interrupted = True
 
-    if inbound_score == 0 and matched_rules:
+    if inbound_score == 0 and not has_direct_score_rule and matched_rules:
         # CRS only emits rule 949110 once the threshold is exceeded; estimate
         # non-blocking inbound score from matched rule severities.
-        inbound_score = sum(
+        estimated = sum(
             _SEVERITY_WEIGHTS.get(rm.severity.upper(), 0)
             for rm in matched_rules
             if rm.rule_id not in _SCORE_RULE_IDS
         )
+        if estimated > 0:
+            inbound_score = estimated
+            score_estimated = True
 
     http_code = resp.get("http_code")
     response_status = int(http_code) if http_code is not None and str(http_code).isdigit() else None
 
     if not interrupted and response_status in (403, 406):
-        # Fallback when a rule disrupts directly (e.g. protocol enforcement 920xxx/921xxx)
-        if any(rm.rule_id in _SCORE_RULE_IDS or rm.message for rm in matched_rules):
+        # Only infer direct WAF disruption when a protocol/custom blocking rule actually fired
+        # (never when only a low-severity warning matched or no rules matched).
+        if any(
+            rm.rule_id in _SCORE_RULE_IDS
+            or (rm.severity in ("0", "1", "2", "CRITICAL", "EMERGENCY", "ALERT"))
+            or ("blocked" in rm.message.lower())
+            or ("denied" in rm.message.lower())
+            or ("access denied" in rm.matched_data.lower())
+            for rm in matched_rules
+        ):
             interrupted = True
 
     return AuditTransaction(
@@ -137,6 +152,7 @@ def parse_audit_entry(entry: dict[str, Any], trace_header: str = "X-Lab-Request-
         interrupted=interrupted,
         inbound_anomaly_score=inbound_score,
         outbound_anomaly_score=outbound_score,
+        score_estimated=score_estimated,
         matched_rules=matched_rules,
         raw_messages_count=len(raw_messages),
     )

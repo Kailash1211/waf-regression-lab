@@ -68,11 +68,14 @@ class LabStorage:
                     latency_overhead_ms REAL,
                     blocked INTEGER NOT NULL,
                     outcome TEXT NOT NULL,
+                    classification_reason TEXT NOT NULL DEFAULT '',
                     error TEXT,
                     audit_transaction_id TEXT,
                     inbound_anomaly_score INTEGER NOT NULL DEFAULT 0,
                     outbound_anomaly_score INTEGER NOT NULL DEFAULT 0,
+                    score_estimated INTEGER NOT NULL DEFAULT 0,
                     matched_rules_json TEXT NOT NULL,
+                    request_snapshot_json TEXT,
                     UNIQUE (run_id, request_id)
                 );
 
@@ -80,6 +83,20 @@ class LabStorage:
                 CREATE INDEX IF NOT EXISTS idx_req_run_category ON request_results (run_id, category);
                 """
             )
+            self._migrate_schema(conn)
+
+    @staticmethod
+    def _migrate_schema(conn: sqlite3.Connection) -> None:
+        """Idempotently migrate older v1.0/v1.1 databases without losing stored runs."""
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(request_results)").fetchall()}
+        migrations = [
+            ("classification_reason", "ALTER TABLE request_results ADD COLUMN classification_reason TEXT NOT NULL DEFAULT ''"),
+            ("score_estimated", "ALTER TABLE request_results ADD COLUMN score_estimated INTEGER NOT NULL DEFAULT 0"),
+            ("request_snapshot_json", "ALTER TABLE request_results ADD COLUMN request_snapshot_json TEXT"),
+        ]
+        for col_name, ddl in migrations:
+            if col_name not in cols:
+                conn.execute(ddl)
 
     def save_run(self, record: RunRecord, *, overwrite: bool = False) -> bool:
         """Persist a RunRecord. Returns True if inserted (or overwritten), False if skipped."""
@@ -128,9 +145,10 @@ class LabStorage:
                 INSERT INTO request_results (
                     run_id, request_id, lab_trace_id, label, category, method, path,
                     baseline_status, baseline_latency_ms, waf_status, waf_latency_ms,
-                    latency_overhead_ms, blocked, outcome, error, audit_transaction_id,
-                    inbound_anomaly_score, outbound_anomaly_score, matched_rules_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    latency_overhead_ms, blocked, outcome, classification_reason, error,
+                    audit_transaction_id, inbound_anomaly_score, outbound_anomaly_score,
+                    score_estimated, matched_rules_json, request_snapshot_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -148,11 +166,14 @@ class LabStorage:
                         r.latency_overhead_ms,
                         1 if r.blocked else 0,
                         r.outcome,
+                        r.classification_reason,
                         r.error,
                         r.audit_transaction_id,
                         r.inbound_anomaly_score,
                         r.outbound_anomaly_score,
+                        1 if r.score_estimated else 0,
                         json.dumps([m.model_dump(mode="json") for m in r.matched_rules]),
+                        json.dumps(r.request_snapshot) if r.request_snapshot is not None else None,
                     )
                     for r in record.results
                 ],
@@ -214,6 +235,10 @@ class LabStorage:
                     "false_negatives": summary.get("false_negatives", 0),
                     "false_positives": summary.get("false_positives", 0),
                     "true_negatives": summary.get("true_negatives", 0),
+                    "errors_count": summary.get("errors_count", 0),
+                    "inconclusive_count": summary.get("inconclusive_count", 0),
+                    "audit_coverage": summary.get("audit_coverage"),
+                    "estimated_score_count": summary.get("estimated_score_count", 0),
                     "detection_rate": row["detection_rate"],
                     "false_positive_rate": row["false_positive_rate"],
                     "avg_overhead_ms": row["avg_overhead_ms"],
@@ -294,7 +319,7 @@ class LabStorage:
     ) -> list[dict[str, Any]]:
         sql = "SELECT * FROM request_results WHERE run_id = ?"
         params: list[Any] = [run_id]
-        if outcome and outcome.upper() in {"TP", "FN", "FP", "TN"}:
+        if outcome and outcome.upper() in {"TP", "FN", "FP", "TN", "ERROR", "INCONCLUSIVE"}:
             sql += " AND outcome = ?"
             params.append(outcome.upper())
         if category:
@@ -306,6 +331,8 @@ class LabStorage:
 
     @staticmethod
     def _row_to_result(row: sqlite3.Row) -> dict[str, Any]:
+        keys = set(row.keys())
+        raw_snapshot = row["request_snapshot_json"] if "request_snapshot_json" in keys else None
         return {
             "request_id": row["request_id"],
             "lab_trace_id": row["lab_trace_id"],
@@ -320,9 +347,12 @@ class LabStorage:
             "latency_overhead_ms": row["latency_overhead_ms"],
             "blocked": bool(row["blocked"]),
             "outcome": row["outcome"],
+            "classification_reason": row["classification_reason"] if "classification_reason" in keys else "",
             "error": row["error"],
             "audit_transaction_id": row["audit_transaction_id"],
             "inbound_anomaly_score": row["inbound_anomaly_score"],
             "outbound_anomaly_score": row["outbound_anomaly_score"],
+            "score_estimated": bool(row["score_estimated"]) if "score_estimated" in keys else False,
             "matched_rules": json.loads(row["matched_rules_json"]),
+            "request_snapshot": json.loads(raw_snapshot) if raw_snapshot else None,
         }

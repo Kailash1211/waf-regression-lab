@@ -10,6 +10,9 @@ Set-Location $RepoRoot
 Write-Host "==> Stopping WAF Regression Lab containers..." -ForegroundColor Cyan
 if (Get-Command docker -ErrorAction SilentlyContinue) {
     & docker compose down -v --remove-orphans
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "docker compose down returned exit code $LASTEXITCODE (containers may already be stopped)."
+    }
 }
 
 if ($RemoveVenv -and (Test-Path ".venv")) {

@@ -1,21 +1,26 @@
-# WAF Regression Test Lab (ModSecurity v3 + OWASP CRS)
+# WAF Regression Test Lab (`v1.2.0`)
 
-An installable, local-only WAF regression lab for **ModSecurity v3** and the **OWASP Core Rule Set (CRS)**. It spins up `nginx + ModSecurity v3 + CRS` in front of a local test app, replays labeled attack and benign corpora (plus imported client HAR or access logs), maps every block to exact CRS rule IDs via JSON audit logs, tracks run history in SQLite, diffs configs and regressions in a dashboard, recommends scoped exclusions with written justifications, and enforces CI quality gates via CLI.
+An installable, local-only WAF regression lab for **ModSecurity v3** and the **OWASP Core Rule Set (CRS `v4.32.0`)**.
 
-> **Scope & Safety:** Strictly for local testing (`127.0.0.1` / `localhost` / `::1`). The runner refuses remote hosts, and the local test app stubs (`/api/files`, `/api/tools/ping`, `/api/webhooks/preview`) never execute commands, read host files, or make outbound requests.
+> **Important distinction:**
+> - **Local installable WAF product** (`waf-regression-lab-v1.2.0.zip` / CLI): Runs live `nginx + ModSecurity v3 + CRS` (or Apache override) in Docker on your machine against a local test app, replays attack and benign corpora, parses JSON audit logs, persists immutable snapshots in SQLite, and starts with an **empty dashboard** (`results/` contains no prior run history).
+> - **Render-hosted historical results dashboard** (`render.yaml` + `Dockerfile.dashboard`): Password-protected read-only web dashboard pre-loaded with the synthetic `demo-results/` benchmarks so reviewers can explore charts, request drill-downs, config diffs, and exclusion justifications in any browser without installing Docker. Render's free tier does **not** run live ModSecurity containers.
+
+> **Scope & Safety:** Replay is strictly restricted to local targets (`127.0.0.1`, `localhost`, `::1`). Environment HTTP proxies are disabled (`trust_env=False`), final resolved request destinations are validated before sending, redirects are never followed, and all local test app stubs (`/api/files`, `/api/tools/ping`, `/api/webhooks/preview`) never execute commands, touch host files, or make outbound requests. Never send attack payloads to public or third-party sites.
 
 ---
 
-## Key Features
+## Corpus Sources & Limitations
 
-- **Docker WAF Lab:** `owasp/modsecurity-crs:nginx` (ModSecurity-nginx `v1.0.5`, `libmodsecurity3 v3.0.19`, OWASP CRS `v4.32.0`) in front of a FastAPI test app with configurable paranoia level (`1–4`), anomaly thresholds, `ALLOWED_METHODS`, and mounted exclusion files.
-- **Labeled Corpora (`corpora/`):** `108` attack requests across **5 classes** (`sqli`, `xss`, `path_traversal`, `cmdi`, `ssrf`) + `82` realistic benign requests (including `22` deliberate false-positive probes).
-- **Client Traffic Importers:** Import **HAR 1.2** exports (strips hop-by-hop headers, redacts auth/cookie headers by default, skips static assets) and **nginx/Apache Combined, Common, or JSON access logs**.
-- **Deterministic Replay & Audit Parser:** Dual-path replay (direct app baseline vs WAF), warmup sampling, unique `X-Lab-Request-ID` header correlation for `100%` audit-log matching, non-blocking anomaly score estimation, and `avg`/`p50`/`p95`/`p99` overhead percentiles.
-- **Web Dashboard (`http://127.0.0.1:8090`):** Zero CDN / zero Node build step. Four tabs: **Overview**, **Requests & Drill-down** (slide-over drawer), **Config Diff**, and **Suggested Exclusions**.
-- **Exclusion Recommender:** Generates narrow, route-and-parameter-scoped `ctl:ruleRemoveTargetById` snippets with **True Positive (`TP`) overlap** counts, risk levels, and written justifications.
-- **CI-Friendly CLI (`waf-lab`):** Exit `0` pass, `1` quality gate/regression failure, `2` runtime/config error; structured `--json` and `--json-logs` output.
-- **Startup Diagnostics:** `waf-lab doctor` and automatic failure classification for port conflicts, ModSecurity/CRS rule syntax errors, audit log permissions, upstream failures, and Docker daemon issues.
+- **Built-in attack corpus (`corpora/attack-core.jsonl`, `108` requests):** Representative canonical payloads adapted from public **OWASP CRS regression tests**, **PayloadsAllTheThings**, and **PortSwigger Web Security Academy** cheatsheets across 5 classes (`sqli`: 22, `xss`: 22, `path_traversal`: 22, `cmdi`: 22, `ssrf`: 20).
+- **Built-in benign corpus (`corpora/benign-app.jsonl`, `82` requests):** Synthetic e-commerce/SaaS workload matching `lab/app/main.py`, including `22` deliberately FP-prone probes tagged `["fp-probe"]`.
+- **Combined regression corpus (`corpora/full-regression.jsonl`, `190` requests):** Used for all benchmark runs below.
+- **Known limitation of access log imports:** Ordinary nginx/Apache access logs record only method, URI/query, status, and optional headers (`Referer`/`User-Agent`). They **cannot reconstruct HTTP request bodies**, so imported `POST`/`PUT`/`PATCH` entries are flagged with `body_available: false` and explicit `import_warnings`. Use **HAR 1.2** exports when request bodies matter.
+- **Other known limitations:**
+  - Sequential replay (`--concurrency 1`, default) measures single-request overhead; use `--concurrency N` for throughput/parallel audit-correlation checks.
+  - Apache override (`docker-compose.apache.yml`) config is validated with `docker compose config`, not yet benchmarked live against an Apache container.
+  - Anomaly scores for non-blocking requests (where CRS does not emit rule `949110`/`959100`) are **estimated** from matched rule severity weights and explicitly labeled `estimated`.
+  - GitHub Actions workflow (`.github/workflows/ci.yml`) requires the GitHub `workflow` OAuth scope when pushing.
 
 ---
 
@@ -23,7 +28,7 @@ An installable, local-only WAF regression lab for **ModSecurity v3** and the **O
 
 - **Docker Desktop** (Windows/macOS) or **Docker Engine + Compose v2** (Linux) — running
 - **Python 3.11+**
-- Ports `8088` (WAF) and `8089` (test app) free on localhost (configurable in `.env`) — dashboard defaults to `8090`
+- Local ports `8088` (WAF), `8089` (test app), and `8090` (dashboard) free on `127.0.0.1` (configurable in `.env`)
 
 ---
 
@@ -42,7 +47,9 @@ chmod +x install.sh uninstall.sh
 ```
 Pass `--start-lab` to build and start the Docker containers immediately.
 
-Both installers verify Python/Docker, create `.venv`, install `waf-regression-lab` editable with the `waf-lab` CLI, copy `.env.example` → `.env`, ensure writable log/data directories, generate corpora if missing, and run `waf-lab doctor`.
+Both installers check every command for failures, verify Python `3.11+` and Docker CLI, create `.venv`, install `waf-regression-lab` editable with `[dev]` tools, verify packaged dashboard templates/static assets exist, initialize `.env`, create least-privilege folders (`chmod 750` on POSIX, **no** `chmod 777`), build corpora if missing, and run `waf-lab doctor`.
+
+*(A clean UTF-8 pinned `requirements.txt` is also provided for environments that inspect or install directly.)*
 
 ---
 
@@ -53,7 +60,8 @@ Edit `.env` (copied from `.env.example`):
 ```dotenv
 WAF_PORT=8088
 APP_PORT=8089
-WAF_IMAGE=owasp/modsecurity-crs:nginx
+WAF_IMAGE=owasp/modsecurity-crs@sha256:b30b113eb1a37c16055b200c0a8f107c2698ecca1c8fc9b249516db39b4c67e8
+WAF_APACHE_IMAGE=owasp/modsecurity-crs:apache
 MODSEC_RULE_ENGINE=On
 MODSEC_AUDIT_ENGINE=On
 BLOCKING_PARANOIA=1
@@ -61,77 +69,93 @@ DETECTION_PARANOIA=1
 ANOMALY_INBOUND=5
 ANOMALY_OUTBOUND=4
 ALLOWED_METHODS=GET HEAD POST PUT PATCH DELETE OPTIONS
+
+# Required when binding the dashboard outside 127.0.0.1
+# WAF_LAB_DASHBOARD_USER=reviewer
+# WAF_LAB_DASHBOARD_PASSWORD=change-me-strong-password
+
+# Audit log rotation threshold (MB)
+WAF_LAB_MAX_AUDIT_MB=25
 ```
 
-Custom exclusion files mounted into the WAF container:
-- `lab/waf/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf` (phase 1/2 `ctl:ruleRemoveTargetById` route+field exclusions)
-- `lab/waf/rules/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf` (configure-time `SecRuleUpdateTargetById` exclusions)
-- Pre-built tuned profile: `lab/waf/rules/profiles/pl3-tuned.conf`
+Custom exclusion files mounted read-only into the WAF container:
+- `lab/waf/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf`
+- `lab/waf/rules/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf`
+- Reusable tuned profile: `lab/waf/rules/profiles/pl3-tuned.conf`
 
-> **Important:** After editing an exclusion file on disk, reload ModSecurity with `waf-lab up --recreate` (nginx reads rule files at startup).
+After editing any exclusion file, reload ModSecurity with **`waf-lab up --recreate`**. During `waf-lab run`, the lab inspects the running container (`docker inspect` + mounted rules) to record **actual effective settings**, hashes both exclusion files, flags any mismatch with host files or CLI flags, and computes `config_hash` over effective settings.
 
 ---
 
-## Usage
+## Usage & CI Gates
 
-Activate the CLI path (or prefix with `.\.venv\Scripts\waf-lab.exe` on Windows / `.venv/bin/waf-lab` on Linux/macOS):
+Prefix commands with `.\.venv\Scripts\waf-lab.exe` (Windows) or `.venv/bin/waf-lab` (Linux/macOS):
 
 ```bash
-# 1. Run pre-flight diagnostics
+# Pre-flight checks
 waf-lab doctor
 
-# 2. Start the WAF lab stack (default PL=1)
+# Start the WAF lab (default PL=1)
 waf-lab up --build
 
-# 3. Replay the full 190-request regression corpus with CI gates
-waf-lab run --corpus corpora/full-regression.jsonl --min-dr 0.90 --max-fpr 0.05 --strict-audit
+# Run regression corpus with strict CI quality gates
+waf-lab run \
+  --corpus corpora/full-regression.jsonl \
+  --min-dr 0.90 \
+  --max-fpr 0.05 \
+  --strict-audit \
+  --fail-on-config-mismatch
 
-# 4. Test a higher paranoia level and compare runs
+# Switch to PL3 with the tuned profile and compare against PL3 untuned
+cp lab/waf/rules/profiles/pl3-tuned.conf lab/waf/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
 waf-lab up --paranoia-level 3 --recreate
-waf-lab run --corpus corpora/full-regression.jsonl --paranoia-level 3 --config-id crs-pl3-untuned
-waf-lab diff --base <RUN_ID_PL1> --target <RUN_ID_PL3> --fail-on-regression
+waf-lab run --corpus corpora/full-regression.jsonl --paranoia-level 3 --config-id pl3-tuned --strict-audit --fail-on-config-mismatch
 
-# 5. Print justified, scoped exclusion rules for false positives
-waf-lab exclusions --run <RUN_ID_PL3>
+# Diff two runs (shows actual exclusion SHA-256 + unified diff!)
+waf-lab diff --base <RUN_A> --target <RUN_B> --fail-on-regression
 
-# 6. Import client traffic samples (HAR or nginx/Apache access log)
-waf-lab import har --input client-checkout.har --output corpora/client-har.jsonl --label benign
-waf-lab import log --input access.log --output corpora/client-log.jsonl --label benign
-waf-lab run --corpus corpora/client-har.jsonl --corpus corpora/attack-core.jsonl
+# Suggest scoped ModSecurity exclusions for false positives
+waf-lab exclusions --run <RUN_ID>
 
-# 7. Launch the web dashboard
+# Import client traffic (preserves duplicate query params & order; redacts secrets/PII by default)
+waf-lab import har --input client.har --output corpora/client-har.jsonl --corpus-name client-a
+waf-lab import log --input access.log --output corpora/client-log.jsonl --corpus-name client-b
+
+# Launch local dashboard (http://127.0.0.1:8090)
 waf-lab dashboard --port 8090
-# Open http://127.0.0.1:8090
 
-# 8. Stop the lab
+# Stop lab
 waf-lab down
 ```
 
-For machine-readable CI pipelines, add `--json` to `run`, `diff`, `exclusions`, or `doctor`, and `--json-logs` globally.
+**CI exit codes:** `0` = pass, `1` = quality gate / regression / error / inconclusive / malformed audit failure, `2` = runtime or config error. `ERROR` and `INCONCLUSIVE` requests are excluded from DR/FPR denominators and fail CI gates by default (use `--allow-inconclusive` only when explicitly desired).
+
+**GitHub Actions workflow:** `.github/workflows/ci.yml` installs the package, verifies dashboard assets, validates all Compose configs, runs `pytest`, starts the WAF lab, executes regression CI gates, uploads run results, and tears down containers with `if: always()`.
 
 ---
 
-## PL1 → PL3 Tuning Summary (Live Benchmark)
+## Verified PL1 → PL3 Benchmark Results (`v1.2.0`)
 
-Measured on `corpora/full-regression.jsonl` (`108` attacks, `82` benign, OWASP CRS `v4.32.0`, 2 warmup requests):
+Live runs against `owasp/modsecurity-crs@sha256:b30b113e...` (CRS `4.32.0`, `Verified=True`, `Errors=0`, `Inconclusive=0`, `190/190` audit log coverage) on `corpora/full-regression.jsonl`:
 
-| Configuration | Detection Rate | False Positive Rate | Avg / P95 Overhead |
-| :--- | :---: | :---: | :---: |
-| **PL1 (default)** | `94.4%` (`102/108`) | `2.4%` (`2/82`) | `1.44` / `2.89 ms` |
-| **PL2 (untuned)** | `99.1%` (`107/108`) | `24.4%` (`20/82`) | `1.95` / `3.85 ms` |
-| **PL3 (untuned)** | **`100.0%` (`108/108`)** | `31.7%` (`26/82`) | `2.26` / `3.91 ms` |
-| **PL3 (tuned exclusions)** | **`99.1%` (`107/108`)** | **`6.1%` (`5/82`)** | `2.35` / `4.21 ms` |
+| Profile | Run ID | Config Hash | Excl. SHA-256 | Detection Rate | False Positive Rate | Avg / P95 Overhead |
+| :--- | :--- | :--- | :--- | :---: | :---: | :---: |
+| **PL1 (default)** | `20261230T145815Z-d951f1a9` | `bb8852952516ad6c` | `e3b0c44298fc1c14` | `94.4%` (`102/108`) | **`2.4%` (`2/82`)** | `1.50 / 3.04 ms` |
+| **PL2 (untuned)** | `20261230T145839Z-649fcb45` | `70ef839d042aaac7` | `e3b0c44298fc1c14` | `99.1%` (`107/108`) | `24.4%` (`20/82`) | `1.85 / 3.40 ms` |
+| **PL3 (untuned)** | `20261230T145904Z-2a6e6740` | `0085fee877ea2ae1` | `e3b0c44298fc1c14` | **`100.0%` (`108/108`)** | `31.7%` (`26/82`) | `2.17 / 3.84 ms` |
+| **PL3 (tuned)** | `20261230T145928Z-9c7d5e2a` | `1e58ab4593c21790` | `dbfe67f75a296a6f` | **`100.0%` (`108/108`)** | **`6.1%` (`5/82`)** | `2.21 / 4.00 ms` |
 
-See [docs/tuning-pl1-to-pl3.md](docs/tuning-pl1-to-pl3.md) for the complete analysis, including the real `dict://` SSRF exclusion trade-off caught by regression testing!
+Full details: [docs/tuning-pl1-to-pl3.md](docs/tuning-pl1-to-pl3.md).
 
 ---
 
 ## Running Tests
 
-```bash
+```powershell
 # Windows
 .\.venv\Scripts\python.exe -m pytest -v
-
+```
+```bash
 # Linux / macOS
 .venv/bin/python -m pytest -v
 ```
@@ -142,13 +166,12 @@ See [docs/tuning-pl1-to-pl3.md](docs/tuning-pl1-to-pl3.md) for the complete anal
 
 | Symptom | Cause | Fix |
 | :--- | :--- | :--- |
-| `port is already allocated` | `8088` or `8089` in use on host | Change `WAF_PORT` / `APP_PORT` in `.env` and run `waf-lab up` |
-| `ALLOWED_METHODS` blocks `PUT`/`PATCH`/`DELETE` (rule `911100`) | Default CRS allows only `GET HEAD POST OPTIONS` | Verify `ALLOWED_METHODS` in `.env` and run `waf-lab up --recreate` |
-| Every request hits rule `920350` | Targeting numeric IP (`127.0.0.1`) instead of hostname | Use `http://localhost:8088` (default in runner) |
-| Edited exclusion file had no effect | Container wasn't restarted after host file edit | Run `waf-lab up --recreate` |
-| `Permission denied` on `modsec_audit.log` (Linux) | Host folder not writable by container `nginx` user | Run `chmod -R 777 lab/waf/logs` and `waf-lab up --recreate` |
-| `ModSecurity ... Rules error` | Syntax error or duplicate rule ID in custom `.conf` | Check `REQUEST-900` / `RESPONSE-999` rule IDs (use `100000+`) |
-| Docker daemon unreachable | Docker Desktop/Engine stopped | Start Docker, then run `waf-lab doctor` |
+| `port is already allocated` | `8088`/`8089` in use on host | Update `WAF_PORT` / `APP_PORT` in `.env` and run `waf-lab up` |
+| `Permission denied` on `modsec_audit.log` (Linux) | Host folder not writable by container `nginx` user | Run `sudo chown 101:101 lab/waf/logs && chmod 750 lab/waf/logs` and `waf-lab up --recreate` |
+| `Host REQUEST-900 exclusion file differs from container copy` | Edited exclusion file without recreating WAF container | Run `waf-lab up --recreate` |
+| `INCONCLUSIVE` outcome on HTTP `403` | App returned `403` or audit log entry missing | Check baseline status and confirm `MODSEC_AUDIT_ENGINE=On` |
+| `Duplicate request ID` on replay | Two imported corpora share identical IDs | Re-import with distinct `--corpus-name` values |
+| Dashboard refuses `0.0.0.0` bind | Auth required outside loopback | Set `WAF_LAB_DASHBOARD_PASSWORD` (and `WAF_LAB_DASHBOARD_USER`) |
 
 ---
 
@@ -160,7 +183,6 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 # Full clean removal
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1 -RemoveVenv -PurgeData
 ```
-
 ```bash
 # Linux / macOS
 ./uninstall.sh
@@ -169,21 +191,11 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1 -RemoveVenv -PurgeData
 
 ---
 
-## Corporate Security & Hardening (`v1.1.0`)
-
-- **Dashboard Auth & Headers:** Binding outside `127.0.0.1` fails closed unless `WAF_LAB_DASHBOARD_PASSWORD` is set (enables constant-time Basic Auth across all routes except minimal `/health`). Responses include strict `CSP`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on `/api/*`.
-- **PII / Secret Scrubbing:** `waf-lab import` recursively redacts passwords, secrets, API keys, JWTs, Bearer tokens, AWS keys, card numbers, session IDs, and non-example emails by default (`--no-redact-pii` opt-out).
-- **Pinned Image Digest:** Default `WAF_IMAGE` is pinned to a verified SHA-256 digest in `docker-compose.yml` and `.env.example`.
-- **Apache Engine Option:** Run `waf-lab up --engine apache` (uses `docker-compose.apache.yml`).
-- **Audit Log Rotation & Concurrency:** Logs auto-rotate in place when exceeding `WAF_LAB_MAX_AUDIT_MB` (`25 MB` default, 3 backups). Use `--concurrency N` on `waf-lab run` for parallel replay testing.
-- **CI Workflow:** Ready-to-use GitHub Actions workflow template in `ci/github-actions-ci.yml` (copy to `.github/workflows/ci.yml` to enable).
-- **Clean Installs vs Review Demo:** The versioned release archive (`waf-regression-lab-v1.1.0.zip`) excludes `demo-results/`, `results/run-*.json`, `data/*.db`, and logs so fresh installs start with an empty dashboard. `demo-results/` is kept in this repo strictly for the hosted Render review dashboard (`render.yaml` + `Dockerfile.dashboard`).
-
 ## Documentation
 
 - [docs/design.md](docs/design.md) — Architecture & data schemas
-- [docs/hosting-guide.md](docs/hosting-guide.md) — Render & Linux VM HTTPS hosting guide
-- [docs/corporate-readiness-report.md](docs/corporate-readiness-report.md) — `v1.1.0` security hardening report
-- [docs/tuning-pl1-to-pl3.md](docs/tuning-pl1-to-pl3.md) — Full PL1 → PL3 tuned benchmark & trade-offs
+- [docs/tuning-pl1-to-pl3.md](docs/tuning-pl1-to-pl3.md) — Verified `v1.2.0` PL1 → PL3 tuning report
+- [docs/hosting-guide.md](docs/hosting-guide.md) — Render historical dashboard & Linux VM HTTPS hosting
+- [docs/corporate-readiness-report.md](docs/corporate-readiness-report.md) — `v1.1.0` security hardening notes
 - [docs/demo-video-script.md](docs/demo-video-script.md) — 5–8 minute demo walkthrough script
 - [CHANGELOG.md](CHANGELOG.md) — Release history

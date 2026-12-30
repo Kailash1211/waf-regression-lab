@@ -41,8 +41,8 @@ jobs:
         run: |
           chmod +x install.sh uninstall.sh
           ./install.sh --skip-doctor
-          sudo chown -R 101:101 lab/waf/logs
-          chmod 750 lab/waf/logs
+          sudo chown -R 101:"$(id -g)" lab/waf/logs
+          sudo chmod 2770 lab/waf/logs
       - name: Bring up WAF lab stack
         run: .venv/bin/waf-lab up --build
       - name: Run regression CI gates

@@ -167,7 +167,7 @@ Full details: [docs/tuning-pl1-to-pl3.md](docs/tuning-pl1-to-pl3.md).
 | Symptom | Cause | Fix |
 | :--- | :--- | :--- |
 | `port is already allocated` | `8088`/`8089` in use on host | Update `WAF_PORT` / `APP_PORT` in `.env` and run `waf-lab up` |
-| `Permission denied` on `modsec_audit.log` (Linux) | Host folder not writable by container `nginx` user | Run `sudo chown 101:101 lab/waf/logs && chmod 750 lab/waf/logs` and `waf-lab up --recreate` |
+| `Permission denied` on `modsec_audit.log` (Linux) | Host folder not writable by container `nginx` user | Run `sudo chown -R 101:"$(id -g)" lab/waf/logs && sudo chmod 2770 lab/waf/logs` and `waf-lab up --recreate` |
 | `Host REQUEST-900 exclusion file differs from container copy` | Edited exclusion file without recreating WAF container | Run `waf-lab up --recreate` |
 | `INCONCLUSIVE` outcome on HTTP `403` | App returned `403` or audit log entry missing | Check baseline status and confirm `MODSEC_AUDIT_ENGINE=On` |
 | `Duplicate request ID` on replay | Two imported corpora share identical IDs | Re-import with distinct `--corpus-name` values |

@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: waf-regression-lab-dashboard
+    runtime: docker
+    dockerfilePath: ./Dockerfile.dashboard
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8090"
+      - key: WAF_LAB_RESULTS_DIR
+        value: /app/demo-results
+      - key: WAF_LAB_CORPORA_DIR
+        value: /app/corpora
+      - key: WAF_LAB_DB_PATH
+        value: /tmp/waf_lab.db
+      - key: WAF_LAB_DASHBOARD_USER
+        value: reviewer
+      - key: WAF_LAB_DASHBOARD_PASSWORD
+        generateValue: true

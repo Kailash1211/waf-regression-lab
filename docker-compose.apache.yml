@@ -1,0 +1,10 @@
+# Optional Docker Compose override to run Apache + ModSecurity + OWASP CRS instead of nginx.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.apache.yml up -d --wait
+services:
+  waf:
+    image: ${WAF_APACHE_IMAGE:-owasp/modsecurity-crs:apache}
+    environment:
+      PORT: "8080"
+      BACKEND: http://app:8000
+      APACHE_PORT: "8080"

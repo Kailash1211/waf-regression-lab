@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{ title }}</title>
+  <link rel="stylesheet" href="/static/dashboard.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">W</div>
+        <div>
+          <h1>WAF Regression Test Lab</h1>
+          <p class="subtitle">ModSecurity v3 · OWASP CRS</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <label class="select-group">
+          <span>Active Run</span>
+          <select id="runSelect" aria-label="Select active run"></select>
+        </label>
+        <button id="importBtn" class="btn btn-secondary" type="button">Import Results</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="overview" role="tab">Overview</button>
+      <button class="tab" data-tab="requests" role="tab">Requests &amp; Drill-down</button>
+      <button class="tab" data-tab="diff" role="tab">Config Diff</button>
+      <button class="tab" data-tab="exclusions" role="tab">Suggested Exclusions</button>
+    </nav>
+
+    <main>
+      <!-- KPI ROW -->
+      <section id="kpiGrid" class="kpi-grid"></section>
+
+      <!-- TAB 1: OVERVIEW -->
+      <section id="tab-overview" class="tab-panel active">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h2>Detection Rate by Attack Class</h2>
+              <span class="muted">True Positives / Attacks</span>
+            </div>
+            <div id="attackChart" class="chart-wrap"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h2>Latency Overhead (ms)</h2>
+              <span class="muted">WAF − Direct App Baseline</span>
+            </div>
+            <div id="latencyChart" class="chart-wrap"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Top False-Positive Rules</h2>
+            <span class="muted">Click a rule to filter Requests</span>
+          </div>
+          <div id="topFpRules"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Run History</h2>
+            <span id="runCountLabel" class="muted"></span>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table" id="historyTable">
+              <thead>
+                <tr>
+                  <th>Run ID</th>
+                  <th>Config</th>
+                  <th>PL</th>
+                  <th>Corpus</th>
+                  <th>Total</th>
+                  <th>Detection</th>
+                  <th>FP Rate</th>
+                  <th>Avg Overhead</th>
+                  <th>P95</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: REQUESTS -->
+      <section id="tab-requests" class="tab-panel">
+        <div class="card">
+          <div class="filters-bar">
+            <div class="chip-group" id="outcomeChips">
+              <button class="chip active" data-outcome="">ALL</button>
+              <button class="chip chip-fp" data-outcome="FP">FP</button>
+              <button class="chip chip-fn" data-outcome="FN">FN</button>
+              <button class="chip chip-tp" data-outcome="TP">TP</button>
+              <button class="chip chip-tn" data-outcome="TN">TN</button>
+            </div>
+            <select id="categoryFilter" aria-label="Filter by category">
+              <option value="">All categories</option>
+            </select>
+            <input id="ruleFilter" type="text" placeholder="Rule ID (e.g. 942190)" />
+            <input id="searchFilter" type="search" placeholder="Search path, ID, message..." />
+            <button id="clearFiltersBtn" class="btn btn-ghost" type="button">Reset</button>
+          </div>
+          <div class="muted small" id="resultsCount"></div>
+          <div class="table-scroll">
+            <table class="data-table clickable" id="requestsTable">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Outcome</th>
+                  <th>Category</th>
+                  <th>Method &amp; Path</th>
+                  <th>Base</th>
+                  <th>WAF</th>
+                  <th>Score</th>
+                  <th>Overhead</th>
+                  <th>Triggered Rules</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: CONFIG DIFF -->
+      <section id="tab-diff" class="tab-panel">
+        <div class="card">
+          <div class="diff-controls">
+            <label class="select-group">
+              <span>Baseline Run (A)</span>
+              <select id="diffBaseSelect"></select>
+            </label>
+            <span class="diff-arrow">→</span>
+            <label class="select-group">
+              <span>Target Run (B)</span>
+              <select id="diffTargetSelect"></select>
+            </label>
+            <button id="compareBtn" class="btn btn-primary" type="button">Compare Runs</button>
+          </div>
+        </div>
+        <div id="diffContent"></div>
+      </section>
+
+      <!-- TAB 4: EXCLUSIONS -->
+      <section id="tab-exclusions" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h2>Suggested Rule Exclusions for False Positives</h2>
+            <span class="muted">Scoped route + parameter exclusions preferred over global disables</span>
+          </div>
+          <div id="exclusionsContent"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- PER-REQUEST DETAIL DRAWER -->
+  <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
+  <aside id="detailDrawer" class="drawer hidden" aria-label="Request drill-down">
+    <div class="drawer-header">
+      <div>
+        <h2 id="drawerTitle">Request Details</h2>
+        <div id="drawerSubtitle" class="muted small"></div>
+      </div>
+      <button id="closeDrawerBtn" class="btn btn-ghost" type="button">✕</button>
+    </div>
+    <div id="drawerBody" class="drawer-body"></div>
+  </aside>
+
+  <script src="/static/dashboard.js"></script>
+</body>
+</html>

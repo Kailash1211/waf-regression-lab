@@ -1,0 +1,9 @@
+# Replace waf-lab.your-domain.com with your VM's DNS name pointing at the server IP.
+# Caddy automatically provisions and renews free Let's Encrypt HTTPS certificates.
+waf-lab.your-domain.com {
+    reverse_proxy dashboard:8090
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        -Server
+    }
+}

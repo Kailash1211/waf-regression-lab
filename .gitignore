@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+dist/
+*.egg-info/
+lab/waf/logs/*.log
+results/*.json
+data/*.db
+corpora/imported-*.jsonl

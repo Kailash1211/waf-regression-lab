@@ -176,11 +176,14 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1 -RemoveVenv -PurgeData
 - **Pinned Image Digest:** Default `WAF_IMAGE` is pinned to a verified SHA-256 digest in `docker-compose.yml` and `.env.example`.
 - **Apache Engine Option:** Run `waf-lab up --engine apache` (uses `docker-compose.apache.yml`).
 - **Audit Log Rotation & Concurrency:** Logs auto-rotate in place when exceeding `WAF_LAB_MAX_AUDIT_MB` (`25 MB` default, 3 backups). Use `--concurrency N` on `waf-lab run` for parallel replay testing.
-- **CI Workflow:** Ready-to-use GitHub Actions workflow in `.github/workflows/ci.yml`.
+- **CI Workflow:** Ready-to-use GitHub Actions workflow template in `ci/github-actions-ci.yml` (copy to `.github/workflows/ci.yml` to enable).
+- **Clean Installs vs Review Demo:** The versioned release archive (`waf-regression-lab-v1.1.0.zip`) excludes `demo-results/`, `results/run-*.json`, `data/*.db`, and logs so fresh installs start with an empty dashboard. `demo-results/` is kept in this repo strictly for the hosted Render review dashboard (`render.yaml` + `Dockerfile.dashboard`).
 
 ## Documentation
 
 - [docs/design.md](docs/design.md) — Architecture & data schemas
+- [docs/hosting-guide.md](docs/hosting-guide.md) — Render & Linux VM HTTPS hosting guide
+- [docs/corporate-readiness-report.md](docs/corporate-readiness-report.md) — `v1.1.0` security hardening report
 - [docs/tuning-pl1-to-pl3.md](docs/tuning-pl1-to-pl3.md) — Full PL1 → PL3 tuned benchmark & trade-offs
 - [docs/demo-video-script.md](docs/demo-video-script.md) — 5–8 minute demo walkthrough script
 - [CHANGELOG.md](CHANGELOG.md) — Release history

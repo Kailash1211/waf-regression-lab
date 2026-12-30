@@ -13,13 +13,13 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import httpx
 
 from .audit_parser import index_by_trace_id, parse_audit_log_file
-from .importers import redact_sensitive_value
-from .models import AuditTransaction, CorpusRequest, Outcome, RequestResult, RunRecord, RunSummary, WafConfig
+from .importers import redact_audit_text, redact_body_for_content_type, redact_sensitive_value
+from .models import AuditTransaction, CorpusRequest, Outcome, RequestResult, RuleMatch, RunRecord, RunSummary, WafConfig
 
 TRACE_HEADER = "X-Lab-Request-ID"
 ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -88,7 +88,7 @@ def percentile(values: list[float], pct: float) -> float | None:
 
 def _sanitized_snapshot(req: CorpusRequest) -> dict[str, Any]:
     raw_headers, _ = redact_sensitive_value(dict(req.headers))
-    raw_body, _ = redact_sensitive_value(req.body)
+    raw_body, _ = redact_body_for_content_type(req.body, req.content_type)
     if req.query_params:
         raw_params = []
         for k, v in req.query_params:
@@ -119,6 +119,20 @@ def _sanitized_snapshot(req: CorpusRequest) -> dict[str, Any]:
     }
 
 
+def _sanitize_matched_rules(rules: list[RuleMatch]) -> list[RuleMatch]:
+    sanitized: list[RuleMatch] = []
+    for rm in rules:
+        safe_msg, _ = redact_sensitive_value(rm.message)
+        safe_data, _ = redact_audit_text(rm.matched_data, variable=rm.variable)
+        sanitized.append(
+            rm.model_copy(
+                update={
+                    "message": str(safe_msg),
+                    "matched_data": str(safe_data),
+                }
+            )
+        )
+    return sanitized
 def _send_request(
     client: httpx.Client,
     base_url: str,
@@ -134,21 +148,22 @@ def _send_request(
     if extra_headers:
         headers.update(extra_headers)
 
-    params: list[tuple[str, str]] | dict[str, str] | None
-    if req.query_params:
-        params = list(req.query_params)
-    elif req.query:
-        params = req.query
-    else:
-        params = None
-
+    # Encode query_params directly into the URL so httpx does not regroup/reorder
+    # duplicate parameter keys (e.g. id=1&sort=asc&id=2 -> id=1&id=2&sort=asc).
     url = f"{base_url.rstrip('/')}{req.path}"
     kwargs: dict[str, Any] = {
         "method": req.method.upper(),
-        "url": url,
-        "params": params,
         "headers": headers,
     }
+    if req.query_params:
+        qs = urlencode(req.query_params, doseq=False)
+        sep = "&" if "?" in url else "?"
+        kwargs["url"] = f"{url}{sep}{qs}" if qs else url
+    elif req.query:
+        kwargs["url"] = url
+        kwargs["params"] = req.query
+    else:
+        kwargs["url"] = url
     if isinstance(req.body, dict):
         kwargs["json"] = req.body
     elif isinstance(req.body, str):
@@ -199,7 +214,9 @@ def classify_request_outcome(
         return "ERROR", False, "waf_timeout" if (waf_error and "timeout" in waf_error.lower()) else "waf_request_error"
     if baseline_error or baseline_status is None:
         return "INCONCLUSIVE", False, "baseline_error"
-    if tx is not None and tx.interrupted:
+    if baseline_status >= 500:
+        return "INCONCLUSIVE", False, f"baseline_{baseline_status}"
+    if tx is not None and (tx.disruptive_action or tx.interrupted):
         return ("TP", True, "waf_interrupted") if label == "attack" else ("FP", True, "waf_interrupted")
     if waf_status >= 500:
         return "ERROR", False, f"upstream_{waf_status}"
@@ -470,12 +487,12 @@ def run_replay(
                 blocked=blocked,
                 outcome=outcome,
                 classification_reason=reason,
-                error=item["waf_err"] or item["base_err"],
+                error=str(redact_sensitive_value(item["waf_err"] or item["base_err"])[0]) if (item["waf_err"] or item["base_err"]) else None,
                 audit_transaction_id=tx.transaction_id if tx else None,
                 inbound_anomaly_score=tx.inbound_anomaly_score if tx else 0,
                 outbound_anomaly_score=tx.outbound_anomaly_score if tx else 0,
                 score_estimated=tx.score_estimated if tx else False,
-                matched_rules=tx.matched_rules if tx else [],
+                matched_rules=_sanitize_matched_rules(tx.matched_rules) if tx else [],
                 request_snapshot=_sanitized_snapshot(req),
             )
         )

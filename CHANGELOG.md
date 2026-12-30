@@ -2,6 +2,18 @@
 
 All notable changes to **WAF Regression Test Lab** are documented here following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.3.0] - 2026-12-30 (Independent QA Follow-Up Release)
+
+### Fixed
+- **Authoritative ModSecurity interruption detection (`audit_parser.py`):** Uses ModSecurity v3's native `transaction.is_interrupted` boolean when present (falling back strictly to explicit `949110`/`959100`/disruptive messages), so non-disruptive `CRITICAL` rule matches on app-generated `403`s stay `INCONCLUSIVE`, while custom `deny` rules (e.g. `100207`) are accurately classified as WAF blocks.
+- **Baseline `5xx` classification (`replay.py`):** Direct app `5xx` responses are now classified `INCONCLUSIVE` (`baseline_5xx`) and excluded from DR/FPR denominators.
+- **Exact outgoing duplicate query parameter ordering (`replay.py`):** Encodes `query_params` directly into the URL via `urlencode(..., doseq=False)` because `httpx`'s `params=` regroups duplicate keys (`id=1&sort=asc&id=2` → `id=1&id=2&sort=asc`).
+- **Cookies, form-encoded passwords & audit-log redaction (`importers.py`, `replay.py`):** Redacts `Cookie`/`Set-Cookie` headers, `application/x-www-form-urlencoded` bodies, error strings, and sensitive ModSecurity `matched_data` / `message` values before persistence or export.
+- **Strict loaded-config verification (`diagnostics.py`, `cli.py`, `models.py`, `analysis.py`):** Parses actual nginx startup logs (`blocking_paranoia_level`, `detection_paranoia_level`, anomaly thresholds, `loaded_rules_count`, `libmodsecurity3 version`), checks exclusion file `mtime` vs container `StartedAt`, and fails closed when `--fail-on-config-mismatch` sees unverified configs or warnings.
+- **Pinned installs (`install.ps1`, `install.sh`, `Dockerfile.dashboard`):** Installs exact tested versions from `requirements.txt` followed by `pip install -e . --no-deps` (`--no-deps .` in Docker). Normalized shell scripts to pure LF.
+- **Regression tests:** Added `tests/test_v13_regression_fixes.py` (`41/41` passing on Windows; `40/40` pre-final test run passing as non-root `uid=10001` on Linux `python:3.11-slim`).
+- **Fresh `v1.3.0` strict benchmarks:** `PL1` (`873` rules), `PL2` (`873`), `PL3 untuned` (`873`), `PL3 tuned` (`880` rules, `100.0%` DR, `6.1%` FPR, `0` errors, `0` inconclusive, `190/190` audit coverage).
+
 ## [1.2.0] - 2026-12-30 (Senior QA & Engineering Review Release)
 
 ### Added

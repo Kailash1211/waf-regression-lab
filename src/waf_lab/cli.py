@@ -130,6 +130,10 @@ def _cmd_run(args: argparse.Namespace, log) -> int:
     for warn in config.verification_warnings:
         log.warning("Config verification: %s", warn)
 
+    if args.fail_on_config_mismatch and (not config.verified_against_container or config.verification_warnings):
+        log.error("Strict verification enabled (--fail-on-config-mismatch): rejecting unverified or mismatched WAF configuration.")
+        return EXIT_RUNTIME_ERROR
+
     try:
         record, out_file, malformed_lines = run_replay(
             corpus_paths=corpus_paths,
@@ -181,8 +185,12 @@ def _cmd_run(args: argparse.Namespace, log) -> int:
             gate_failures.append(f"errors_count {s.errors_count} > 0")
         if s.inconclusive_count > 0:
             gate_failures.append(f"inconclusive_count {s.inconclusive_count} > 0")
-    if args.fail_on_config_mismatch and config.verification_warnings:
-        gate_failures.append("container config verification warnings present")
+    if args.fail_on_config_mismatch:
+        if not config.verified_against_container:
+            log.error("Strict config verification rejected unverified WAF configuration.")
+            gate_failures.append("waf_config_unverified")
+        if config.verification_warnings:
+            gate_failures.append("container config verification warnings present")
 
     if args.json:
         print(

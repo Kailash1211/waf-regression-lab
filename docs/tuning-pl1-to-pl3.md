@@ -1,20 +1,20 @@
-# Paranoia Level Tuning Report (`v1.2.0`): PL1 → PL2 → PL3 → PL3 (Tuned)
+# Paranoia Level Tuning Report (`v1.3.0`): PL1 → PL2 → PL3 → PL3 (Tuned)
 
 **Date:** 2026-12-30  
 **Engine:** nginx + ModSecurity-nginx `v1.0.5` + `libmodsecurity3 v3.0.19` + OWASP CRS `v4.32.0` (`owasp/modsecurity-crs@sha256:b30b113eb1a37c16055b200c0a8f107c2698ecca1c8fc9b249516db39b4c67e8`)  
 **Corpus:** `corpora/full-regression.jsonl` (`190` labeled requests: `108` attack, `82` benign including `22` FP probes)  
-**Verification:** All 4 runs recorded with `verified_against_container=True`, `--strict-audit`, `--fail-on-config-mismatch`, `errors_count=0`, `inconclusive_count=0`, and `190/190` (`100.0%`) audit-log coverage.
+**Verification:** All 4 runs recorded with `verified_against_container=True`, startup log loaded-rule verification (`873` default / `880` tuned), `--strict-audit`, `--fail-on-config-mismatch`, `errors_count=0`, `inconclusive_count=0`, and `190/190` (`100.0%`) audit-log coverage.
 
 ---
 
 ## 1. Summary Comparison Matrix (Verified Live Runs)
 
-| Profile | Run ID | Config Hash | Excl. SHA-256 (`REQUEST-900`) | Detection Rate | False Positive Rate | Est. Scores | Avg / P50 / P95 / P99 Overhead |
-| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| **PL1 (default)** | `20261230T145815Z-d951f1a9` | `bb8852952516ad6c` | `e3b0c44298fc1c14` *(none)* | `94.4%` (`102/108`) | **`2.4%` (`2/82`)** | `0` | `1.50 / 1.00 / 3.04 / 3.54 ms` |
-| **PL2 (untuned)** | `20261230T145839Z-649fcb45` | `70ef839d042aaac7` | `e3b0c44298fc1c14` *(none)* | `99.1%` (`107/108`) | `24.4%` (`20/82`) | `0` | `1.85 / 1.43 / 3.40 / 4.20 ms` |
-| **PL3 (untuned)** | `20261230T145904Z-2a6e6740` | `0085fee877ea2ae1` | `e3b0c44298fc1c14` *(none)* | **`100.0%` (`108/108`)** | `31.7%` (`26/82`) | `1` | `2.17 / 1.74 / 3.84 / 5.21 ms` |
-| **PL3 (tuned)** | `20261230T145928Z-9c7d5e2a` | `1e58ab4593c21790` | `dbfe67f75a296a6f` *(`pl3-tuned.conf`)* | **`100.0%` (`108/108`)** | **`6.1%` (`5/82`)** | `1` | `2.21 / 1.69 / 4.00 / 4.80 ms` |
+| Profile | Run ID | Rules | Config Hash | Excl. SHA-256 (`REQUEST-900`) | Detection Rate | False Positive Rate | Est. Scores | Avg / P50 / P95 / P99 Overhead |
+| :--- | :--- | :---: | :--- | :--- | :---: | :---: | :---: | :---: |
+| **PL1 (default)** | `20261230T152706Z-25ff2404` | `873` | `ed4780446acfe1e5` | `e3b0c44298fc1c14` *(none)* | `94.4%` (`102/108`) | **`2.4%` (`2/82`)** | `0` | `1.33 / 0.95 / 2.64 / 2.96 ms` |
+| **PL2 (untuned)** | `20261230T152730Z-8f2a0776` | `873` | `600cc3ad396b8b80` | `e3b0c44298fc1c14` *(none)* | `99.1%` (`107/108`) | `24.4%` (`20/82`) | `0` | `2.19 / 1.91 / 4.00 / 4.61 ms` |
+| **PL3 (untuned)** | `20261230T152753Z-c3b93541` | `873` | `1259ae9619570b9c` | `e3b0c44298fc1c14` *(none)* | **`100.0%` (`108/108`)** | `31.7%` (`26/82`) | `1` | `2.27 / 1.90 / 4.22 / 5.13 ms` |
+| **PL3 (tuned)** | `20261230T152922Z-1abf4887` | `880` | `49adcf498e53fc2f` | `dbfe67f75a296a6f` *(`pl3-tuned.conf`)* | **`100.0%` (`108/108`)** | **`6.1%` (`5/82`)** | `1` | `2.49 / 2.20 / 4.62 / 5.07 ms` |
 
 ---
 

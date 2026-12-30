@@ -36,6 +36,9 @@ class CorpusRequest(BaseModel):
 class WafConfig(BaseModel):
     config_id: str
     engine: str = "nginx-modsecurity-v3"
+    modsecurity_version: str = ""
+    loaded_rules_count: int | None = None
+    container_started_at: str = ""
     waf_image: str = "owasp/modsecurity-crs:nginx"
     waf_image_digest: str = ""
     crs_version: str = "unknown"
@@ -59,7 +62,7 @@ class WafConfig(BaseModel):
     def config_hash(self) -> str:
         payload = self.model_dump(mode="json")
         # Hash effective WAF behavior, excluding labels and verification metadata.
-        for key in ("config_id", "verified_against_container", "verification_warnings"):
+        for key in ("config_id", "verified_against_container", "verification_warnings", "container_started_at"):
             payload.pop(key, None)
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
@@ -90,6 +93,8 @@ class AuditTransaction(BaseModel):
     uri: str = ""
     response_status: int | None = None
     interrupted: bool = False
+    disruptive_action: bool = False
+    blocking_rule_ids: list[str] = Field(default_factory=list)
     inbound_anomaly_score: int = 0
     outbound_anomaly_score: int = 0
     score_estimated: bool = False

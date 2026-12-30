@@ -43,9 +43,14 @@ if [[ ! -d ".venv" ]]; then
   "$PYTHON_BIN" -m venv .venv
 fi
 
-echo "==> Installing waf-regression-lab (editable) and dependencies..."
+echo "==> Installing tested pinned dependencies and waf-regression-lab..."
 .venv/bin/python -m pip install --upgrade pip --quiet
-.venv/bin/python -m pip install -e ".[dev]" --quiet
+if [[ -f "requirements.txt" ]]; then
+  .venv/bin/python -m pip install -r requirements.txt --quiet
+  .venv/bin/python -m pip install -e . --no-deps --quiet
+else
+  .venv/bin/python -m pip install -e ".[dev]" --quiet
+fi
 
 # Verify packaged dashboard templates and static assets are accessible.
 .venv/bin/python -c "

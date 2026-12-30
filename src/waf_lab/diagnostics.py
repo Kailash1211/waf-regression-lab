@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -308,8 +309,45 @@ def read_exclusion_file_snapshot(path: Path) -> tuple[list[str], str, str]:
     return summary, digest, active_text
 
 
+def parse_waf_startup_logs(logs: str) -> dict[str, Any]:
+    """Extract actually loaded ModSecurity/CRS settings from nginx container startup logs."""
+    parsed: dict[str, Any] = {}
+    for key, pattern in (
+        ("blocking_paranoia_level", r"blocking_paranoia_level=(\d+)"),
+        ("detection_paranoia_level", r"detection_paranoia_level=(\d+)"),
+        ("inbound_anomaly_score_threshold", r"inbound_anomaly_score_threshold=(\d+)"),
+        ("outbound_anomaly_score_threshold", r"outbound_anomaly_score_threshold=(\d+)"),
+        ("loaded_rules_count", r"rules loaded inline/local/remote:\s*\d+/(\d+)/\d+"),
+    ):
+        m = re.search(pattern, logs)
+        if m:
+            parsed[key] = int(m.group(1))
+    m_modsec = re.search(r"libmodsecurity3 version\s+([0-9.]+)", logs)
+    if m_modsec:
+        parsed["modsecurity_version"] = m_modsec.group(1)
+    m_methods = re.search(r"allowed_methods=([^\r\n]+)", logs)
+    if m_methods:
+        parsed["allowed_methods"] = m_methods.group(1).strip()
+    return parsed
+
+
+def _parse_iso_utc(ts: str) -> datetime | None:
+    if not ts:
+        return None
+    normalized = ts.strip().replace("Z", "+00:00")
+    # Truncate nanoseconds to microseconds for Python datetime.fromisoformat.
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?([+-]\d{2}:\d{2})$", normalized)
+    if m:
+        frac = (m.group(2) or "")[:7]
+        normalized = f"{m.group(1)}{frac}{m.group(3)}"
+    try:
+        return datetime.fromisoformat(normalized).astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
 def inspect_running_waf_container(container_name: str = "waf-lab-proxy") -> dict[str, Any] | None:
-    """Inspect live Docker container env, image digest, CRS version, and mounted exclusions."""
+    """Inspect live Docker container env, image digest, CRS version, startup loaded config, and mounted exclusions."""
     if not shutil.which("docker"):
         return None
     try:
@@ -320,6 +358,8 @@ def inspect_running_waf_container(container_name: str = "waf-lab-proxy") -> dict
         if not items or not isinstance(items, list):
             return None
         info = items[0]
+        state = info.get("State") or {}
+        started_at = str(state.get("StartedAt") or "")
         cfg = info.get("Config") or {}
         env_map: dict[str, str] = {}
         for entry in cfg.get("Env") or []:
@@ -355,6 +395,9 @@ def inspect_running_waf_container(container_name: str = "waf-lab-proxy") -> dict
             m = re.search(r"(\d+\.\d+\.\d+)", ver_proc.stdout.strip())
             crs_version = m.group(1) if m else ver_proc.stdout.strip()
 
+        logs_proc = _run_cmd(["docker", "logs", "--tail", "250", container_name], timeout=10)
+        startup_loaded = parse_waf_startup_logs((logs_proc.stdout or "") + "\n" + (logs_proc.stderr or ""))
+
         before_content = ""
         after_content = ""
         for target_var, remote_path in (
@@ -370,9 +413,11 @@ def inspect_running_waf_container(container_name: str = "waf-lab-proxy") -> dict
 
         return {
             "container_name": container_name,
+            "started_at": started_at,
             "image": image_ref,
             "image_digest": repo_digest or image_id,
             "crs_version": crs_version,
+            "startup_loaded": startup_loaded,
             "env": env_map,
             "before_crs_raw": before_content,
             "after_crs_raw": after_content,
@@ -416,6 +461,9 @@ def build_effective_waf_config(
     a_summary, a_sha, a_text = read_exclusion_file_snapshot(after_path)
 
     engine = "nginx-modsecurity-v3"
+    modsecurity_version = ""
+    loaded_rules_count: int | None = None
+    container_started_at = ""
     waf_image = "owasp/modsecurity-crs:nginx"
     waf_image_digest = ""
     crs_version = requested_crs_version
@@ -429,14 +477,22 @@ def build_effective_waf_config(
 
     live = inspect_running_waf_container(container_name) if verify_container else None
     if live:
-        verified = True
         env = live["env"]
+        startup = live.get("startup_loaded") or {}
+        container_started_at = str(live.get("started_at") or "")
+        modsecurity_version = str(startup.get("modsecurity_version") or "")
+        loaded_rules_count = startup.get("loaded_rules_count")
         waf_image = live["image"] or waf_image
         waf_image_digest = live["image_digest"]
         if "apache" in waf_image.lower():
             engine = "apache-modsecurity-v3"
         if live["crs_version"]:
             crs_version = live["crs_version"]
+
+        verified = True
+        if loaded_rules_count is None or loaded_rules_count <= 0:
+            verified = False
+            warnings.append("Could not verify ModSecurity loaded rules count from container startup logs.")
 
         live_bpl = env.get("BLOCKING_PARANOIA")
         live_dpl = env.get("DETECTION_PARANOIA")
@@ -451,18 +507,42 @@ def build_effective_waf_config(
             if requested_pl is not None and requested_pl != actual_bpl:
                 warnings.append(f"Requested PL={requested_pl} differs from running container BLOCKING_PARANOIA={actual_bpl}; recorded actual container value.")
             blocking_pl = actual_bpl
+        if "blocking_paranoia_level" in startup and startup["blocking_paranoia_level"] != blocking_pl:
+            verified = False
+            warnings.append(
+                f"ModSecurity startup log blocking_paranoia_level={startup['blocking_paranoia_level']} "
+                f"differs from container env BLOCKING_PARANOIA={blocking_pl}."
+            )
         if live_dpl and live_dpl.isdigit():
             detection_pl = int(live_dpl)
+        if "detection_paranoia_level" in startup and startup["detection_paranoia_level"] != detection_pl:
+            verified = False
+            warnings.append(
+                f"ModSecurity startup log detection_paranoia_level={startup['detection_paranoia_level']} "
+                f"differs from container env DETECTION_PARANOIA={detection_pl}."
+            )
         if live_in and live_in.isdigit():
             actual_in = int(live_in)
             if requested_inbound_threshold is not None and requested_inbound_threshold != actual_in:
                 warnings.append(f"Requested inbound threshold={requested_inbound_threshold} differs from container ANOMALY_INBOUND={actual_in}; recorded actual container value.")
             inbound_thr = actual_in
+        if "inbound_anomaly_score_threshold" in startup and startup["inbound_anomaly_score_threshold"] != inbound_thr:
+            verified = False
+            warnings.append(
+                f"ModSecurity startup log inbound_anomaly_score_threshold={startup['inbound_anomaly_score_threshold']} "
+                f"differs from container env ANOMALY_INBOUND={inbound_thr}."
+            )
         if live_out and live_out.isdigit():
             actual_out = int(live_out)
             if requested_outbound_threshold is not None and requested_outbound_threshold != actual_out:
                 warnings.append(f"Requested outbound threshold={requested_outbound_threshold} differs from container ANOMALY_OUTBOUND={actual_out}; recorded actual container value.")
             outbound_thr = actual_out
+        if "outbound_anomaly_score_threshold" in startup and startup["outbound_anomaly_score_threshold"] != outbound_thr:
+            verified = False
+            warnings.append(
+                f"ModSecurity startup log outbound_anomaly_score_threshold={startup['outbound_anomaly_score_threshold']} "
+                f"differs from container env ANOMALY_OUTBOUND={outbound_thr}."
+            )
         if live_re:
             rule_engine = live_re
         if live_ae:
@@ -472,13 +552,28 @@ def build_effective_waf_config(
                 warnings.append(f"Requested ALLOWED_METHODS differs from container value '{live_methods}'; recorded actual container value.")
             allowed_methods = live_methods
 
-        # Always capture exclusion content actually mounted inside the running container!
+        # Verify exclusion files match container copy AND were not edited after container startup.
         cb_sum, cb_sha, cb_text = _parse_active_exclusion_text(live.get("before_crs_raw", ""))
         ca_sum, ca_sha, ca_text = _parse_active_exclusion_text(live.get("after_crs_raw", ""))
         if b_sha and cb_sha and b_sha != cb_sha:
+            verified = False
             warnings.append("Host REQUEST-900 exclusion file differs from container copy (run `waf-lab up --recreate`).")
         if a_sha and ca_sha and a_sha != ca_sha:
+            verified = False
             warnings.append("Host RESPONSE-999 exclusion file differs from container copy (run `waf-lab up --recreate`).")
+
+        started_dt = _parse_iso_utc(container_started_at)
+        if started_dt is not None:
+            for label, fpath in (("REQUEST-900", before_path), ("RESPONSE-999", after_path)):
+                if fpath.is_file():
+                    mtime_dt = datetime.fromtimestamp(fpath.stat().st_mtime, tz=timezone.utc)
+                    # Allow 2s tolerance for container startup filesystem ordering.
+                    if (mtime_dt - started_dt).total_seconds() > 2.0:
+                        verified = False
+                        warnings.append(
+                            f"{label} exclusion file was modified after WAF container started; run `waf-lab up --recreate` to reload."
+                        )
+
         b_summary, b_sha, b_text = cb_sum, cb_sha, cb_text
         a_summary, a_sha, a_text = ca_sum, ca_sha, ca_text
     elif verify_container:
@@ -487,6 +582,9 @@ def build_effective_waf_config(
     return {
         "config_id": config_id,
         "engine": engine,
+        "modsecurity_version": modsecurity_version,
+        "loaded_rules_count": loaded_rules_count,
+        "container_started_at": container_started_at,
         "waf_image": waf_image,
         "waf_image_digest": waf_image_digest,
         "crs_version": crs_version,

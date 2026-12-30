@@ -49,9 +49,14 @@ if (-not (Test-Path ".venv")) {
 $VenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
 $WafLab = Join-Path $RepoRoot ".venv\Scripts\waf-lab.exe"
 
-Write-Host "==> Installing waf-regression-lab (editable) and dependencies..."
+Write-Host "==> Installing tested pinned dependencies and waf-regression-lab..."
 Invoke-Checked { & $VenvPy -m pip install --upgrade pip --quiet } "Upgrading pip"
-Invoke-Checked { & $VenvPy -m pip install -e ".[dev]" --quiet } "Installing waf-regression-lab"
+if (Test-Path "requirements.txt") {
+    Invoke-Checked { & $VenvPy -m pip install -r requirements.txt --quiet } "Installing pinned requirements.txt"
+    Invoke-Checked { & $VenvPy -m pip install -e . --no-deps --quiet } "Installing waf-regression-lab (editable, pinned deps)"
+} else {
+    Invoke-Checked { & $VenvPy -m pip install -e ".[dev]" --quiet } "Installing waf-regression-lab"
+}
 
 # Verify packaged dashboard templates and static assets are accessible.
 Invoke-Checked {

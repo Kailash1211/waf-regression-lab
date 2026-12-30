@@ -1,4 +1,4 @@
-# WAF Regression Test Lab (`v1.2.0`)
+# WAF Regression Test Lab (`v1.3.0`)
 
 An installable, local-only WAF regression lab for **ModSecurity v3** and the **OWASP Core Rule Set (CRS `v4.32.0`)**.
 
@@ -27,7 +27,7 @@ An installable, local-only WAF regression lab for **ModSecurity v3** and the **O
 ## Prerequisites
 
 - **Docker Desktop** (Windows/macOS) or **Docker Engine + Compose v2** (Linux) — running
-- **Python 3.11+**
+- **Python 3.11+** (on Debian/Ubuntu, also install `python3-venv`: `sudo apt-get install -y python3-venv`)
 - Local ports `8088` (WAF), `8089` (test app), and `8090` (dashboard) free on `127.0.0.1` (configurable in `.env`)
 
 ---
@@ -47,7 +47,7 @@ chmod +x install.sh uninstall.sh
 ```
 Pass `--start-lab` to build and start the Docker containers immediately.
 
-Both installers check every command for failures, verify Python `3.11+` and Docker CLI, create `.venv`, install `waf-regression-lab` editable with `[dev]` tools, verify packaged dashboard templates/static assets exist, initialize `.env`, create least-privilege folders (`chmod 750` on POSIX, **no** `chmod 777`), build corpora if missing, and run `waf-lab doctor`.
+Both installers check every command for failures, verify Python `3.11+` and Docker CLI, create `.venv`, install the **tested pinned versions** from `requirements.txt` (`pip install -r requirements.txt && pip install -e . --no-deps`), verify packaged dashboard templates/static assets exist, initialize `.env`, create least-privilege folders (`chmod 750` on POSIX, **no** `chmod 777`), build corpora if missing, and run `waf-lab doctor`.
 
 *(A clean UTF-8 pinned `requirements.txt` is also provided for environments that inspect or install directly.)*
 
@@ -134,16 +134,16 @@ waf-lab down
 
 ---
 
-## Verified PL1 → PL3 Benchmark Results (`v1.2.0`)
+## Verified PL1 → PL3 Benchmark Results (`v1.3.0`)
 
-Live runs against `owasp/modsecurity-crs@sha256:b30b113e...` (CRS `4.32.0`, `Verified=True`, `Errors=0`, `Inconclusive=0`, `190/190` audit log coverage) on `corpora/full-regression.jsonl`:
+Live runs against `owasp/modsecurity-crs@sha256:b30b113e...` (`libmodsecurity3 3.0.19`, CRS `4.32.0`, `Verified=True`, `Errors=0`, `Inconclusive=0`, `190/190` audit log coverage) on `corpora/full-regression.jsonl`:
 
-| Profile | Run ID | Config Hash | Excl. SHA-256 | Detection Rate | False Positive Rate | Avg / P95 Overhead |
-| :--- | :--- | :--- | :--- | :---: | :---: | :---: |
-| **PL1 (default)** | `20261230T145815Z-d951f1a9` | `bb8852952516ad6c` | `e3b0c44298fc1c14` | `94.4%` (`102/108`) | **`2.4%` (`2/82`)** | `1.50 / 3.04 ms` |
-| **PL2 (untuned)** | `20261230T145839Z-649fcb45` | `70ef839d042aaac7` | `e3b0c44298fc1c14` | `99.1%` (`107/108`) | `24.4%` (`20/82`) | `1.85 / 3.40 ms` |
-| **PL3 (untuned)** | `20261230T145904Z-2a6e6740` | `0085fee877ea2ae1` | `e3b0c44298fc1c14` | **`100.0%` (`108/108`)** | `31.7%` (`26/82`) | `2.17 / 3.84 ms` |
-| **PL3 (tuned)** | `20261230T145928Z-9c7d5e2a` | `1e58ab4593c21790` | `dbfe67f75a296a6f` | **`100.0%` (`108/108`)** | **`6.1%` (`5/82`)** | `2.21 / 4.00 ms` |
+| Profile | Run ID | Rules | Config Hash | Excl. SHA-256 | Detection Rate | False Positive Rate | Avg / P95 Overhead |
+| :--- | :--- | :---: | :--- | :--- | :---: | :---: | :---: |
+| **PL1 (default)** | `20261230T152706Z-25ff2404` | `873` | `ed4780446acfe1e5` | `e3b0c44298fc1c14` | `94.4%` (`102/108`) | **`2.4%` (`2/82`)** | `1.33 / 2.64 ms` |
+| **PL2 (untuned)** | `20261230T152730Z-8f2a0776` | `873` | `600cc3ad396b8b80` | `e3b0c44298fc1c14` | `99.1%` (`107/108`) | `24.4%` (`20/82`) | `2.19 / 4.00 ms` |
+| **PL3 (untuned)** | `20261230T152753Z-c3b93541` | `873` | `1259ae9619570b9c` | `e3b0c44298fc1c14` | **`100.0%` (`108/108`)** | `31.7%` (`26/82`) | `2.27 / 4.22 ms` |
+| **PL3 (tuned)** | `20261230T152922Z-1abf4887` | `880` | `49adcf498e53fc2f` | `dbfe67f75a296a6f` | **`100.0%` (`108/108`)** | **`6.1%` (`5/82`)** | `2.49 / 4.62 ms` |
 
 Full details: [docs/tuning-pl1-to-pl3.md](docs/tuning-pl1-to-pl3.md).
 

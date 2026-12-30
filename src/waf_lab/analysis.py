@@ -10,6 +10,8 @@ _CONFIG_DIFF_FIELDS = [
     "config_id",
     "config_hash",
     "engine",
+    "modsecurity_version",
+    "loaded_rules_count",
     "waf_image_digest",
     "crs_version",
     "blocking_paranoia_level",

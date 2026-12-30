@@ -22,6 +22,11 @@ _OUTBOUND_SCORE_RE = re.compile(
 # "Matched Data: union select found within ARGS:q: 1' UNION SELECT 1--"
 # "Matched Data: /../ found within REQUEST_URI_RAW: /api/files?path=../../../../etc/passwd"
 _MATCHED_VAR_RE = re.compile(r"found within\s+([A-Z0-9_]+(?::[^\s:]+)?)", re.IGNORECASE)
+_DISRUPTIVE_MSG_RE = re.compile(
+    r"(inbound anomaly score exceeded|outbound anomaly score exceeded|access denied with code|disrupting transaction|connection closed)",
+    re.IGNORECASE,
+)
+_BLOCKING_RULE_IDS = {"949110", "959100"}
 _SCORE_RULE_IDS = {"949110", "959100", "980130", "980140"}
 _SEVERITY_WEIGHTS = {
     "2": 5,
@@ -90,7 +95,11 @@ def parse_audit_entry(entry: dict[str, Any], trace_header: str = "X-Lab-Request-
     matched_rules: list[RuleMatch] = []
     inbound_score = 0
     outbound_score = 0
-    interrupted = False
+    tx_interrupted_flag = tx.get("is_interrupted")
+    has_explicit_flag = isinstance(tx_interrupted_flag, bool)
+    interrupted = bool(tx_interrupted_flag) if has_explicit_flag else False
+    disruptive_action = interrupted
+    blocking_rule_ids: list[str] = []
     score_estimated = False
     has_direct_score_rule = False
 
@@ -104,15 +113,21 @@ def parse_audit_entry(entry: dict[str, Any], trace_header: str = "X-Lab-Request-
         if in_match:
             inbound_score = max(inbound_score, int(in_match.group(1)))
             has_direct_score_rule = True
-            if rm.rule_id == "949110":
+            if rm.rule_id == "949110" and (not has_explicit_flag or interrupted):
                 interrupted = True
+                disruptive_action = True
+                if rm.rule_id not in blocking_rule_ids:
+                    blocking_rule_ids.append(rm.rule_id)
 
         out_match = _OUTBOUND_SCORE_RE.search(rm.message)
         if out_match:
             outbound_score = max(outbound_score, int(out_match.group(1)))
             has_direct_score_rule = True
-            if rm.rule_id == "959100":
+            if rm.rule_id == "959100" and (not has_explicit_flag or interrupted):
                 interrupted = True
+                disruptive_action = True
+                if rm.rule_id not in blocking_rule_ids:
+                    blocking_rule_ids.append(rm.rule_id)
 
     if inbound_score == 0 and not has_direct_score_rule and matched_rules:
         # CRS only emits rule 949110 once the threshold is exceeded; estimate
@@ -129,18 +144,22 @@ def parse_audit_entry(entry: dict[str, Any], trace_header: str = "X-Lab-Request-
     http_code = resp.get("http_code")
     response_status = int(http_code) if http_code is not None and str(http_code).isdigit() else None
 
-    if not interrupted and response_status in (403, 406):
-        # Only infer direct WAF disruption when a protocol/custom blocking rule actually fired
-        # (never when only a low-severity warning matched or no rules matched).
-        if any(
-            rm.rule_id in _SCORE_RULE_IDS
-            or (rm.severity in ("0", "1", "2", "CRITICAL", "EMERGENCY", "ALERT"))
-            or ("blocked" in rm.message.lower())
-            or ("denied" in rm.message.lower())
-            or ("access denied" in rm.matched_data.lower())
-            for rm in matched_rules
-        ):
-            interrupted = True
+    if not has_explicit_flag and not interrupted and response_status in (403, 406):
+        # Fallback for synthetic/older audit logs without transaction.is_interrupted:
+        # require explicit blocking/disruptive rule evidence (never bare severity=2).
+        for rm in matched_rules:
+            msg_lower = rm.message.lower()
+            data_lower = rm.matched_data.lower()
+            if (
+                rm.rule_id in _BLOCKING_RULE_IDS
+                or _DISRUPTIVE_MSG_RE.search(rm.message)
+                or "access denied with code" in data_lower
+                or "blocked by policy" in msg_lower
+            ):
+                interrupted = True
+                disruptive_action = True
+                if rm.rule_id and rm.rule_id not in blocking_rule_ids:
+                    blocking_rule_ids.append(rm.rule_id)
 
     return AuditTransaction(
         transaction_id=str(tx.get("unique_id") or ""),
@@ -150,6 +169,8 @@ def parse_audit_entry(entry: dict[str, Any], trace_header: str = "X-Lab-Request-
         uri=str(req.get("uri") or ""),
         response_status=response_status,
         interrupted=interrupted,
+        disruptive_action=disruptive_action,
+        blocking_rule_ids=blocking_rule_ids,
         inbound_anomaly_score=inbound_score,
         outbound_anomaly_score=outbound_score,
         score_estimated=score_estimated,

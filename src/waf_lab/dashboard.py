@@ -94,7 +94,7 @@ def create_app(
         auth_password if auth_password is not None else os.environ.get("WAF_LAB_DASHBOARD_PASSWORD", "")
     )
 
-    app = FastAPI(title="WAF Regression Test Lab Dashboard", version="1.2.0")
+    app = FastAPI(title="WAF Regression Test Lab Dashboard", version="1.3.0")
 
     @app.middleware("http")
     async def security_and_auth_middleware(request: Request, call_next) -> Response:

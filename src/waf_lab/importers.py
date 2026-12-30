@@ -8,7 +8,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 from .models import CorpusRequest, Label
 
@@ -42,9 +42,15 @@ SKIP_HEADERS = {
 AUTH_HEADERS = {"authorization", "cookie", "x-api-key", "x-auth-token", "proxy-authorization", "x-csrf-token"}
 
 SENSITIVE_KEY_RE = re.compile(
-    r"(pass(word|wd|phrase)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|cvv|cvc|ssn|card[_-]?number|credit[_-]?card|iban|session([_-]?id)?|sid|csrf|xsrf|auth(entication)?|sig(nature)?)",
+    r"(pass(word|wd|phrase)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|cvv|cvc|ssn|card[_-]?number|credit[_-]?card|iban|session([_-]?id)?|sid|csrf|xsrf|auth(entication|orization)?|set-cookie|cookie|sig(nature)?)",
     re.I,
 )
+_SENSITIVE_VAR_RE = re.compile(
+    r"(REQUEST_COOKIES|REQUEST_HEADERS:(?:Cookie|Set-Cookie|Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token)|ARGS(?::json)?\.(?:pass|pwd|secret|token|api_?key|session|csrf|auth)|ARGS:(?:pass|pwd|secret|token|api_?key|session|csrf|auth))",
+    re.I,
+)
+_COOKIE_LINE_RE = re.compile(r"\b((?:Set-)?Cookie\s*:\s*)([^\r\n]+)", re.I)
+_MATCHED_DATA_VAL_RE = re.compile(r"(Matched Data:\s*)(.+?)(\s+found within\s+)(.+)$", re.I | re.S)
 _PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S)
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
 _BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{10,}", re.I)
@@ -93,6 +99,9 @@ def _redact_string(value: str) -> tuple[str, int]:
     value, ui_n = _URL_USERINFO_RE.subn(r"\1[REDACTED]:[REDACTED]@", value)
     count += ui_n
 
+    value, ck_n = _COOKIE_LINE_RE.subn(r"\1[REDACTED_COOKIE]", value)
+    count += ck_n
+
     def _mask_email(m: re.Match[str]) -> str:
         nonlocal count
         count += 1
@@ -105,6 +114,51 @@ def _redact_string(value: str) -> tuple[str, int]:
 
     value = _EMAIL_RE.sub(_mask_email, value)
     return value, count
+
+
+def redact_form_encoded(body: str) -> tuple[str, int]:
+    """Redact sensitive keys/values inside application/x-www-form-urlencoded bodies."""
+    if not body or "=" not in body:
+        return _redact_string(body)
+    pairs = parse_qsl(body, keep_blank_values=True)
+    if not pairs:
+        return _redact_string(body)
+    total = 0
+    redacted_pairs: list[tuple[str, str]] = []
+    for k, v in pairs:
+        rv, n = redact_sensitive_value(v, key_name=k)
+        redacted_pairs.append((k, str(rv)))
+        total += n
+    return urlencode(redacted_pairs, doseq=False), total
+
+
+def redact_body_for_content_type(body: Any, content_type: str | None = None) -> tuple[Any, int]:
+    """Redact JSON, form-encoded, or raw text request bodies safely."""
+    if isinstance(body, str) and content_type and "x-www-form-urlencoded" in content_type.lower():
+        return redact_form_encoded(body)
+    if isinstance(body, str) and (not content_type) and "=" in body and "\n" not in body and not body.lstrip().startswith(("{", "<")):
+        # Heuristic fallback for form-encoded strings missing explicit Content-Type.
+        if any(SENSITIVE_KEY_RE.search(k) for k, _ in parse_qsl(body, keep_blank_values=True)):
+            return redact_form_encoded(body)
+    return redact_sensitive_value(body)
+
+
+def redact_audit_text(text: str, variable: str = "") -> tuple[str, int]:
+    """Redact secrets, cookies, passwords, and tokens from ModSecurity audit-log snippets."""
+    if not text:
+        return text, 0
+    m = _MATCHED_DATA_VAL_RE.match(text)
+    target_var = variable or (m.group(4) if m else "")
+    is_sensitive_var = bool(target_var and _SENSITIVE_VAR_RE.search(target_var))
+    if m and is_sensitive_var:
+        # Preserve variable name & rule context while removing raw secret value.
+        var_part = m.group(4).split(":", 2)
+        safe_target = ":".join(var_part[:2]) if len(var_part) >= 2 else var_part[0]
+        return f"{m.group(1)}[REDACTED]{m.group(3)}{safe_target}: [REDACTED]", 1
+    redacted, count = _redact_string(text)
+    if is_sensitive_var and count == 0:
+        return "[REDACTED]", 1
+    return redacted, count
 
 
 def redact_sensitive_value(value: Any, key_name: str = "") -> tuple[Any, int]:
@@ -279,7 +333,7 @@ def import_har_file(
                 stats["redacted_fields"] += n_q
             query_pairs = red_pairs
             headers, n_h = redact_sensitive_value(headers)
-            body, n_b = redact_sensitive_value(body)
+            body, n_b = redact_body_for_content_type(body, content_type)
             stats["redacted_fields"] += n_h + n_b
 
         resp_status = (entry.get("response") or {}).get("status") if isinstance(entry.get("response"), dict) else None
